@@ -1,0 +1,15 @@
+[package]
+name = "trqroo-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "trqroo"
+path = "src/main.rs"
+
+[dependencies]
+trqroo-core = { path = "../trqroo-core" }

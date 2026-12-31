@@ -1,0 +1,16 @@
+[workspace]
+members = ["crates/trqroo-core", "crates/trqroo-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Md Deluair Hossen"]
+repository = "https://github.com/deluair/trqroo-rs"
+description = "Tariff-Rate Quota (TRQ) MCP, Rules of Origin (ROO), multi-HS6 Armington-CET-CBAM partial equilibrium, and tariff/FX pass-through engine in pure std Rust"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

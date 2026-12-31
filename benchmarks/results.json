@@ -1,0 +1,49 @@
+{
+  "repo": "trqroo-rs",
+  "crate": "trqroo",
+  "domain": "macro-trade",
+  "measured_at_utc": "2026-12-31T00:53:40Z",
+  "primary_host": "m5",
+  "engines": {
+    "rust_m5": {
+      "median_ms": 80.593,
+      "scale_ms_median": 80.593,
+      "peak_rss_mib": 95.77
+    },
+    "python_m5": {
+      "median_ms": 1168.458,
+      "scale_ms_median": 1168.458,
+      "peak_rss_mib": 144.22
+    }
+  },
+  "speedups": {
+    "rust_vs_python": 14.5,
+    "rust_vs_python_full_suite": 12.16
+  },
+  "parity": {
+    "max_abs_diff": 3.756e-10,
+    "max_rel_diff": 3.756e-10,
+    "trq_kkt_residual_max": 3.229e-11,
+    "trq_vs_scipy_max_abs_diff": 1.637e-11,
+    "multi_trq_kkt_residual_max": 4.924e-13,
+    "multi_trq_vs_scipy_max_abs_diff": 3.756e-10,
+    "fill_rate_mle_vs_scipy_max_abs_diff": 2.482e-08,
+    "roo_vs_scipy_max_abs_diff": 1.887e-15,
+    "armington_market_clearing_residual_max": 1.489e-11,
+    "armington_ev_abs_diff": 3.956e-11,
+    "armington_ev_rel_diff": 5.42e-14,
+    "passthrough_vs_numpy_max_abs_diff": 1.732e-14,
+    "passthrough_landed_identity_gap": 7.772e-15
+  },
+  "breakdown_ms": {
+    "trq_250_rust_ms": 4.368,
+    "trq_250_python_ms": 1.745,
+    "roo_250_rust_ms": 5.163,
+    "roo_250_python_ms": 0.833,
+    "armington_2000hs6_rust_ms": 80.593,
+    "armington_2000hs6_python_ms": 1168.458,
+    "passthrough_ols_6000obs_rust_ms": 5.787,
+    "passthrough_iv_dom_6000obs_rust_ms": 6.557,
+    "passthrough_iv_dom_6000obs_python_ms": 4.564
+  }
+}
