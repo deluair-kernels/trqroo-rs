@@ -13,7 +13,7 @@
 //! - [`armington`]: Multi-thousand-HS6 simultaneous bilateral Armington import demand + CET
 //!   (Constant Elasticity of Transformation) export supply partial equilibrium solver with
 //!   compound/specific duties, AD/CVD duties, CBAM border carbon charges, coupled TRQ/ROO
-//!   wedges, WITS-SMART trade creation/diversion, and exact EV/CV/PS welfare decomposition.
+//!   wedges, volume and sourcing effects, and quasi-linear welfare decomposition.
 //! - [`passthrough`]: Amiti-Redding-Weinstein (2019) / Fajgelbaum et al. (2020) multi-way HDFE
 //!   panel regression, 2SLS IV, cluster-robust / two-way CGM variance estimation, and
 //!   structural tariff/FX pass-through incidence.
@@ -21,6 +21,7 @@
 //!   JSON serialization/deserialization helpers.
 
 pub mod armington;
+pub mod inference;
 pub mod json;
 pub mod linalg;
 pub mod passthrough;
@@ -77,3 +78,4 @@ impl From<std::io::Error> for TrqrooError {
         Self::IoError(err.to_string())
     }
 }
+pub mod screen;

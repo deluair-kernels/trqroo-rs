@@ -13,3 +13,4 @@ path = "src/main.rs"
 
 [dependencies]
 trqroo-core = { path = "../trqroo-core" }
+csv = "1.4"

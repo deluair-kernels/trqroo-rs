@@ -2,7 +2,7 @@
 //! multi-bilateral Fischer-Burmeister MCP solver, rent allocation models, and
 //! endogenous fill-rate MLE estimation.
 
-use crate::linalg::{norm_cdf, norm_pdf, solve_linear};
+use crate::linalg::{norm_cdf, norm_pdf, solve_in_place};
 use crate::TrqrooError;
 
 /// Import demand functional form for single-market TRQ equilibrium.
@@ -376,6 +376,23 @@ fn solve_1d_market_clearing(
             Ok((world_price, p_d, q))
         }
         SupplySpec::IsoElastic { scale, elasticity } => {
+            if let DemandSpec::Linear { intercept, slope } = *demand {
+                if slope * s_eff >= intercept {
+                    return Ok((0.0, s_eff, 0.0));
+                }
+            }
+            if let DemandSpec::IsoElastic {
+                scale: a,
+                elasticity: sigma,
+            } = *demand
+            {
+                if s_eff == 0.0 {
+                    let pw =
+                        ((a.ln() - scale.ln() - sigma * t.ln_1p()) / (sigma + elasticity)).exp();
+                    let pd = pw * (1.0 + t);
+                    return Ok((pw, pd, demand.quantity(pd)?));
+                }
+            }
             // Solve f(pw) = D(pw*(1+t) + s_eff) - scale * pw^elasticity = 0 on (0, inf)
             let eval_excess = |pw: f64| -> Result<f64, TrqrooError> {
                 let p_d = pw * (1.0 + t) + s_eff;
@@ -418,9 +435,22 @@ fn solve_1d_market_clearing(
                 } else {
                     hi = pw;
                 }
-                let eps = 1e-7 * pw;
-                let df_dpw = (eval_excess(pw + eps)? - eval_excess(pw - eps)?) / (2.0 * eps);
-                let df_dx = df_dpw * pw;
+                let pd = pw * (1.0 + t) + s_eff;
+                let q = demand.quantity(pd)?;
+                let slope = match *demand {
+                    DemandSpec::IsoElastic {
+                        elasticity: sigma, ..
+                    } => -sigma * q / pd,
+                    DemandSpec::Linear { slope, .. } => {
+                        if q > 0.0 {
+                            -slope
+                        } else {
+                            0.0
+                        }
+                    }
+                    DemandSpec::SemiLog { slope, .. } => -slope * q,
+                };
+                let df_dx = slope * pw * (1.0 + t) - elasticity * scale * pw.powf(elasticity);
                 let mut x_next = if df_dx.abs() > 1e-15 {
                     x - f / df_dx
                 } else {
@@ -613,7 +643,7 @@ pub fn solve_trq_mcp(spec: &TrqSpec) -> Result<TrqSolution, TrqrooError> {
         over_quota_landed_price: p2,
         domestic_price: pd,
         shadow_quota_rent: mu,
-        rent_ad_valorem_equiv: mu / pw,
+        rent_ad_valorem_equiv: if pw > 0.0 { mu / pw } else { 0.0 },
         total_quota_rent,
         government_tariff_revenue,
         auction_revenue,
@@ -694,7 +724,7 @@ pub struct MultiTrqSolution {
 
 #[inline]
 fn fb_smoothed(a: f64, b: f64, eps: f64) -> f64 {
-    (a * a + b * b + eps * eps).sqrt() - a - b
+    a.hypot(b).hypot(eps) - a - b
 }
 
 /// Solve a coupled multi-bilateral Armington TRQ MCP using homotopy Fischer-Burmeister Semismooth Newton.
@@ -732,6 +762,18 @@ pub fn solve_multi_trq_mcp(spec: &MultiTrqSpec) -> Result<MultiTrqSolution, Trqr
             || ex.base_quantity <= 0.0
             || !ex.base_world_price.is_finite()
             || ex.base_world_price <= 0.0
+            || ex.supply_elasticity.is_nan()
+            || ex
+                .bilateral_quota
+                .is_some_and(|q| !q.is_finite() || q < 0.0)
+            || [
+                ex.in_quota_ad_valorem,
+                ex.over_quota_ad_valorem,
+                ex.in_quota_specific,
+                ex.over_quota_specific,
+            ]
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.0)
             || ex.supply_elasticity <= 0.0
         {
             return Err(TrqrooError::InvalidInput(format!(
@@ -771,7 +813,22 @@ pub fn solve_multi_trq_mcp(spec: &MultiTrqSpec) -> Result<MultiTrqSolution, Trqr
         x[5 * n] = 0.0;
     }
 
-    let eval_residual = |state: &[f64], eps: f64| -> Result<(Vec<f64>, f64), TrqrooError> {
+    let eval_residual = |state: &[f64],
+                         eps: f64,
+                         f: &mut [f64],
+                         mut jac: Option<&mut [f64]>|
+     -> Result<f64, TrqrooError> {
+        let gradient = |a: f64, b: f64| {
+            let r = a.hypot(b).hypot(eps);
+            if r == 0.0 {
+                (-1.0, -1.0)
+            } else {
+                (a / r - 1.0, b / r - 1.0)
+            }
+        };
+        if let Some(j) = jac.as_deref_mut() {
+            j.fill(0.0);
+        }
         let mu_g = if has_global { state[5 * n] } else { 0.0 };
         let sigma = spec.armington_sigma;
         let eps_agg = spec.composite_demand_elasticity;
@@ -793,7 +850,6 @@ pub fn solve_multi_trq_mcp(spec: &MultiTrqSpec) -> Result<MultiTrqSolution, Trqr
             agg.powf(1.0 / (1.0 - sigma))
         };
 
-        let mut f = vec![0.0; dim];
         let mut global_m1_sum = 0.0;
 
         for (i, ex) in spec.exporters.iter().enumerate() {
@@ -833,6 +889,48 @@ pub fn solve_multi_trq_mcp(spec: &MultiTrqSpec) -> Result<MultiTrqSolution, Trqr
                 f[5 * i + 4] = mu;
             }
 
+            if let Some(j) = jac.as_deref_mut() {
+                let k = 5 * i;
+                let at = |r: usize, c: usize| (k + r) * dim + k + c;
+                if ex.supply_elasticity.is_finite() {
+                    j[at(0, 0)] = -ex.supply_elasticity * (m1 + m2 - f[k]) / pw;
+                    j[at(0, 2)] = 1.0;
+                    j[at(0, 3)] = 1.0;
+                } else {
+                    j[at(0, 0)] = 1.0;
+                }
+                j[at(1, 2)] = 1.0;
+                j[at(1, 3)] = 1.0;
+                for h in 0..n {
+                    let ph = state[5 * h + 1];
+                    let share = if (sigma - 1.0).abs() < 1e-8 {
+                        shares[h]
+                    } else {
+                        shares[h] * (ph / pd0[h] / pm).powf(1.0 - sigma)
+                    };
+                    j[(k + 1) * dim + 5 * h + 1] = -d_i * (sigma + eps_agg) * share / ph;
+                }
+                j[at(1, 1)] += d_i * sigma / pd;
+                let (a, b) = gradient(m1, g_in);
+                j[at(2, 0)] = b * (1.0 + ex.in_quota_ad_valorem);
+                j[at(2, 1)] = -b;
+                j[at(2, 2)] = a;
+                j[at(2, 4)] = b;
+                if has_global && ex.shares_global_quota {
+                    j[(k + 2) * dim + 5 * n] = b;
+                }
+                let (a, b) = gradient(m2, g_over);
+                j[at(3, 0)] = b * (1.0 + ex.over_quota_ad_valorem);
+                j[at(3, 1)] = -b;
+                j[at(3, 3)] = a;
+                if let Some(q) = ex.bilateral_quota {
+                    let (a, b) = gradient(mu, q - m1);
+                    j[at(4, 4)] = a;
+                    j[at(4, 2)] = -b;
+                } else {
+                    j[at(4, 4)] = 1.0;
+                }
+            }
             if ex.shares_global_quota {
                 global_m1_sum += m1;
             }
@@ -840,58 +938,56 @@ pub fn solve_multi_trq_mcp(spec: &MultiTrqSpec) -> Result<MultiTrqSolution, Trqr
 
         if has_global {
             f[5 * n] = fb_smoothed(mu_g, global_cap - global_m1_sum, eps);
+            if let Some(j) = jac {
+                let (a, b) = gradient(mu_g, global_cap - global_m1_sum);
+                j[dim * dim - 1] = a;
+                for (i, ex) in spec.exporters.iter().enumerate() {
+                    if ex.shares_global_quota {
+                        j[5 * n * dim + 5 * i + 2] = -b;
+                    }
+                }
+            }
         }
-
-        Ok((f, pm))
+        if !pm.is_finite() || f.iter().any(|x| !x.is_finite()) {
+            return Err(TrqrooError::InvalidInput(
+                "nonfinite multi-TRQ residual".into(),
+            ));
+        }
+        Ok(pm)
     };
 
     // Homotopy continuation on Fischer-Burmeister smoothing epsilon
     let eps_schedule = [1e-3, 1e-5, 1e-8, 0.0];
 
+    let mut jac = vec![0.0; dim * dim];
+    let mut f = vec![0.0; dim];
+    let mut fc = f.clone();
+    let mut step = f.clone();
+    let mut cand = f.clone();
     for &eps in &eps_schedule {
         for _iter in 0..80 {
-            let (f, _) = eval_residual(&x, eps)?;
-            let norm: f64 = f.iter().map(|v| v * v).sum::<f64>().sqrt();
-            if norm < 1e-11 {
+            eval_residual(&x, eps, &mut f, Some(&mut jac))?;
+            let norm = f.iter().map(|v| v * v).sum::<f64>().sqrt();
+            if norm < 1e-12 {
                 break;
             }
-
-            // Finite-difference Clarke Jacobian with central difference
-            let mut jac = vec![0.0; dim * dim];
-            for col in 0..dim {
-                let h = 1e-7 * x[col].abs().max(1.0);
-                let orig = x[col];
-                x[col] = orig + h;
-                let (fp, _) = eval_residual(&x, eps)?;
-                x[col] = orig - h;
-                let (fm, _) = eval_residual(&x, eps)?;
-                x[col] = orig;
-                let inv_2h = 0.5 / h;
-                for row in 0..dim {
-                    jac[row * dim + col] = (fp[row] - fm[row]) * inv_2h;
-                }
+            for i in 0..dim {
+                step[i] = -f[i];
             }
-
-            // Add tiny Levenberg-Marquardt damping if needed
-            let mut rhs: Vec<f64> = f.iter().map(|v| -v).collect();
-            let step = match solve_linear(&mut jac.clone(), &mut rhs, dim) {
-                Ok(s) => s,
-                Err(_) => {
-                    let lambda = (1e-6 * norm).max(1e-8);
-                    let mut damped = jac;
-                    for i in 0..dim {
-                        damped[i * dim + i] += lambda;
-                    }
-                    let mut rhs2: Vec<f64> = f.iter().map(|v| -v).collect();
-                    solve_linear(&mut damped, &mut rhs2, dim)?
+            if solve_in_place(&mut jac, &mut step, dim).is_err() {
+                eval_residual(&x, eps, &mut f, Some(&mut jac))?;
+                for i in 0..dim {
+                    jac[i * dim + i] += (1e-6 * norm).max(1e-8);
+                    step[i] = -f[i];
                 }
-            };
+                solve_in_place(&mut jac, &mut step, dim)?;
+            }
 
             // Backtracking line search enforcing positive prices
             let mut alpha = 1.0;
             let mut accepted = false;
             for _ in 0..25 {
-                let mut cand = x.clone();
+                cand.copy_from_slice(&x);
                 let mut valid = true;
                 for j in 0..dim {
                     cand[j] += alpha * step[j];
@@ -909,10 +1005,10 @@ pub fn solve_multi_trq_mcp(spec: &MultiTrqSpec) -> Result<MultiTrqSolution, Trqr
                     }
                 }
                 if valid {
-                    let (fc, _) = eval_residual(&cand, eps)?;
+                    eval_residual(&cand, eps, &mut fc, None)?;
                     let c_norm: f64 = fc.iter().map(|v| v * v).sum::<f64>().sqrt();
                     if c_norm < (1.0 - 1e-4 * alpha) * norm || c_norm < 1e-11 {
-                        x = cand;
+                        x.copy_from_slice(&cand);
                         accepted = true;
                         break;
                     }
@@ -938,9 +1034,9 @@ pub fn solve_multi_trq_mcp(spec: &MultiTrqSpec) -> Result<MultiTrqSolution, Trqr
         }
     }
 
-    let (f_exact, final_pm) = eval_residual(&x, 0.0)?;
-    let max_res = f_exact.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-    if max_res > 1e-6 {
+    let final_pm = eval_residual(&x, 0.0, &mut f, None)?;
+    let max_res = f.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+    if max_res > 1e-10 {
         return Err(TrqrooError::ConvergenceFailure {
             solver: "multi_trq_mcp",
             iterations: 320,
@@ -1027,6 +1123,7 @@ pub fn estimate_trq_fill_rate(obs: &[TrqObservation]) -> Result<FillRateEstimate
     }
     for (i, o) in obs.iter().enumerate() {
         if !o.observed_fill_rate.is_finite()
+            || (o.over_quota_active && o.observed_fill_rate < 1.0 - 1e-6)
             || o.observed_fill_rate <= 0.0
             || o.observed_fill_rate > 1.0 + 1e-12
             || !o.in_quota_tariff.is_finite()
@@ -1041,6 +1138,45 @@ pub fn estimate_trq_fill_rate(obs: &[TrqObservation]) -> Result<FillRateEstimate
         }
     }
 
+    let interval = |hi: f64, lo: f64| {
+        if lo > 0.0 {
+            norm_cdf(-lo) - norm_cdf(-hi)
+        } else {
+            norm_cdf(hi) - norm_cdf(lo)
+        }
+    };
+    // The derivative of a censored probability is a difference of normal
+    // densities at the two price thresholds, including the tax regressor.
+    let score = |b: &[f64; 4]| {
+        let sigma = b[3].exp();
+        let mut grad = [0.0; 4];
+        for o in obs {
+            let x = o.in_quota_tariff.ln_1p();
+            let y = o.over_quota_tariff.ln_1p();
+            let z = o.log_demand_to_quota_proxy;
+            let hi = (b[0] + b[1] * x + b[2] * z) / sigma;
+            let lo = (b[0] + b[1] * y + b[2] * z) / sigma;
+            let (a, d, s) = if o.observed_fill_rate < 1.0 - 1e-6 {
+                let e = o.observed_fill_rate.ln() / sigma - hi;
+                (e, 0.0, e * e - 1.0)
+            } else if o.over_quota_active {
+                let a = norm_pdf(lo) / norm_cdf(lo);
+                (0.0, a, -lo * a)
+            } else if y - x > 1e-12 {
+                let p = interval(hi, lo);
+                let (a, d) = (norm_pdf(hi) / p, -norm_pdf(lo) / p);
+                (a, d, -hi * a - lo * d)
+            } else {
+                let a = norm_pdf(hi) / norm_cdf(hi);
+                (a, 0.0, -hi * a)
+            };
+            grad[0] += (a + d) / sigma;
+            grad[1] += (a * x + d * y) / sigma;
+            grad[2] += (a + d) * z / sigma;
+            grad[3] += s;
+        }
+        grad
+    };
     // Negative censored log-likelihood for params = [alpha, beta_t, beta_proxy, log_sigma]
     let neg_ll = |theta: &[f64; 4]| -> f64 {
         let sigma = theta[3].exp().clamp(1e-4, 20.0);
@@ -1052,8 +1188,7 @@ pub fn estimate_trq_fill_rate(obs: &[TrqObservation]) -> Result<FillRateEstimate
             if o.observed_fill_rate < 1.0 - 1e-6 {
                 let y = o.observed_fill_rate.ln();
                 let z = (y - mu) * inv_sig;
-                let p = norm_pdf(z) * inv_sig;
-                ll += p.max(1e-300).ln();
+                ll += -0.5 * z * z - sigma.ln() - 0.5 * std::f64::consts::TAU.ln();
             } else {
                 // Quota filled: partition strictly into Regime 2 (binding) vs Regime 3 (over-quota)
                 let gap = ((1.0 + o.over_quota_tariff) / (1.0 + o.in_quota_tariff)).ln();
@@ -1063,7 +1198,7 @@ pub fn estimate_trq_fill_rate(obs: &[TrqObservation]) -> Result<FillRateEstimate
                 if o.over_quota_active {
                     ll += p_over.max(1e-300).ln();
                 } else if gap > 1e-12 {
-                    ll += (p_filled - p_over).max(1e-300).ln();
+                    ll += interval(mu * inv_sig, mu2 * inv_sig).max(1e-300).ln();
                 } else {
                     ll += p_filled.max(1e-300).ln();
                 }
@@ -1165,11 +1300,50 @@ pub fn estimate_trq_fill_rate(obs: &[TrqObservation]) -> Result<FillRateEstimate
 
     let (best1, val1) = run_nm([0.0, -1.5, 1.0, (0.5_f64).ln()]);
     let (best2, val2) = run_nm([0.1, -3.0, 0.8, (0.3_f64).ln()]);
-    let (best, best_val) = if val2 < val1 {
+    let (mut best, mut best_val) = if val2 < val1 {
         (best2, val2)
     } else {
         (best1, val1)
     };
+    // A flat likelihood cannot resolve the last digits of the maximizer
+    // from objective values alone. Polish the interior solution by its score.
+    for _ in 0..6 {
+        let mut step = score(&best);
+        if step.iter().any(|x| !x.is_finite()) || step.iter().all(|x| x.abs() < 1e-12) {
+            break;
+        }
+        let mut jac = [0.0; 16];
+        for j in 0..4 {
+            let h = 1e-5 * best[j].abs().max(1.0);
+            let mut b = best;
+            b[j] += h;
+            let plus = score(&b);
+            b[j] -= 2.0 * h;
+            let minus = score(&b);
+            for i in 0..4 {
+                jac[4 * i + j] = (plus[i] - minus[i]) / (2.0 * h);
+            }
+        }
+        solve_in_place(&mut jac, &mut step, 4)?;
+        let next = std::array::from_fn(|j| best[j] - step[j]);
+        let val = neg_ll(&next);
+        if !val.is_finite() || val > best_val + 1e-11 || !(1e-4..20.0).contains(&next[3].exp()) {
+            break;
+        }
+        best = next;
+        best_val = val;
+    }
+    if !best_val.is_finite()
+        || score(&best)
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > 1e-6 * obs.len() as f64)
+    {
+        return Err(TrqrooError::ConvergenceFailure {
+            solver: "fill_rate_score",
+            iterations: 6,
+            residual: score(&best).into_iter().map(f64::abs).fold(0.0, f64::max),
+        });
+    }
     let sigma = best[3].exp().clamp(1e-4, 20.0);
     let mut predicted_fill_rates = Vec::with_capacity(obs.len());
     let mut regime_probabilities = Vec::with_capacity(obs.len());
@@ -1178,11 +1352,11 @@ pub fn estimate_trq_fill_rate(obs: &[TrqObservation]) -> Result<FillRateEstimate
         let x_t = (1.0 + o.in_quota_tariff).ln();
         let mu = best[0] + best[1] * x_t + best[2] * o.log_demand_to_quota_proxy;
         let p_filled = norm_cdf(mu / sigma);
-        let p_under = 1.0 - p_filled;
+        let p_under = norm_cdf(-mu / sigma);
         let gap = ((1.0 + o.over_quota_tariff) / (1.0 + o.in_quota_tariff)).ln();
         let mu2 = mu + best[1] * gap;
         let p_over = norm_cdf(mu2 / sigma).min(p_filled);
-        let p_bind = (p_filled - p_over).max(0.0);
+        let p_bind = interval(mu / sigma, mu2 / sigma).max(0.0);
 
         // Exact truncated log-normal expectation E[min(exp(mu + sigma Z), 1)]
         let trunc_exp = (mu + 0.5 * sigma * sigma).exp() * norm_cdf((-mu - sigma * sigma) / sigma);

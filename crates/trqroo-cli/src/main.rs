@@ -4,6 +4,7 @@
 //! Command-line interface for `trqroo`: 3-regime TRQ MCP, ROO compliance & PUR,
 //! multi-HS6 Armington-CET-CBAM partial equilibrium, and tariff/FX pass-through econometrics.
 
+mod table;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -11,10 +12,11 @@ use std::process;
 use std::time::Instant;
 use trqroo_core::armington::{
     solve_portfolio_parallel, BilateralFlow, CbamParams, ExporterSupplyParams, Hs6Sector,
-    ImporterDemandParams,
+    ImporterDemandParams, SmartCut,
 };
+use trqroo_core::inference::Inference;
 use trqroo_core::json::JsonValue;
-use trqroo_core::passthrough::{estimate_passthrough, DomesticPricePanel, PassthroughPanel};
+use trqroo_core::passthrough::{estimate_with_inference, DomesticPricePanel, PassthroughPanel};
 use trqroo_core::roo::{
     evaluate_roo, CtcRule, CumulationMode, FirmSizeDist, InputComponent, OriginStatus,
     RooProductSpec, RvcMethod,
@@ -49,9 +51,31 @@ fn run() -> Result<(), TrqrooError> {
     let mut output_path: Option<String> = None;
     let mut threads: usize = 0;
 
+    let mut inference = String::from("auto");
+    let mut quota = None;
+    let mut duty = None;
     let mut idx = 2;
     while idx < args.len() {
         match args[idx].as_str() {
+            "--se" if sub == "passthrough" => {
+                idx += 1;
+                inference = args
+                    .get(idx)
+                    .ok_or_else(|| TrqrooError::InvalidInput("missing --se option".into()))?
+                    .clone();
+            }
+            option @ ("--quota-share" | "--over-duty") if sub == "screen" => {
+                idx += 1;
+                let value = args
+                    .get(idx)
+                    .and_then(|x| x.parse::<f64>().ok())
+                    .ok_or_else(|| TrqrooError::InvalidInput(format!("invalid {option}")))?;
+                if option == "--quota-share" {
+                    quota = Some(value);
+                } else {
+                    duty = Some(value);
+                }
+            }
             "--input" | "-i" => {
                 idx += 1;
                 let v = args.get(idx).ok_or_else(|| {
@@ -87,15 +111,26 @@ fn run() -> Result<(), TrqrooError> {
     let in_file = input_path
         .ok_or_else(|| TrqrooError::InvalidInput("missing required --input <path>".into()))?;
     let raw = fs::read_to_string(&in_file)?;
-    let doc = JsonValue::parse(&raw)?;
+    let doc = match sub {
+        "screen" => table::screen(
+            &raw,
+            quota.ok_or_else(|| TrqrooError::InvalidInput("missing --quota-share".into()))?,
+            duty.ok_or_else(|| TrqrooError::InvalidInput("missing --over-duty".into()))?,
+        )?,
+        "passthrough" if in_file.to_ascii_lowercase().ends_with(".csv") => table::panel(&raw)?,
+        "passthrough" => table::complete_cases(JsonValue::parse(&raw)?)?,
+        _ => JsonValue::parse(&raw)?,
+    };
 
     let out_json = match sub {
+        "screen" => doc,
+        "smart" => handle_smart(&doc)?,
         "trq" => handle_trq(&doc)?,
         "multi-trq" => handle_multi_trq(&doc)?,
         "fill-rate" => handle_fill_rate(&doc)?,
         "roo" => handle_roo(&doc)?,
         "armington" => handle_armington(&doc, threads)?,
-        "passthrough" => handle_passthrough(&doc)?,
+        "passthrough" => handle_passthrough(&doc, &inference)?,
         other => {
             return Err(TrqrooError::InvalidInput(format!(
                 "unknown subcommand '{other}'"
@@ -113,7 +148,7 @@ fn run() -> Result<(), TrqrooError> {
 
 fn print_usage() {
     eprintln!(
-        "Usage: trqroo <trq|multi-trq|fill-rate|roo|armington|passthrough> --input <file.json> [--output <file.json>] [--threads <N>]"
+        "Usage: trqroo <screen|smart|trq|multi-trq|fill-rate|roo|armington|passthrough> --input <file.json|file.csv> [--quota-share Q --over-duty T] [--output <file.json>] [--threads <N>] [--se <method>]"
     );
 }
 
@@ -487,7 +522,12 @@ fn handle_roo(doc: &JsonValue) -> Result<JsonValue, TrqrooError> {
         let cumulation = match o.get("cumulation").map(|v| v.as_str()).transpose()? {
             Some("diagonal") => CumulationMode::Diagonal,
             Some("full") => CumulationMode::Full,
-            _ => CumulationMode::Bilateral,
+            Some("bilateral") | None => CumulationMode::Bilateral,
+            Some(other) => {
+                return Err(TrqrooError::InvalidInput(format!(
+                    "unknown cumulation '{other}'"
+                )))
+            }
         };
         let dist_o = req(o, "firm_distribution")?.as_object()?;
         let firm_distribution = match req(dist_o, "type")?.as_str()? {
@@ -650,6 +690,35 @@ fn parse_cbam(v: Option<&JsonValue>) -> Result<CbamParams, TrqrooError> {
     }
 }
 
+fn handle_smart(doc: &JsonValue) -> Result<JsonValue, TrqrooError> {
+    let mut rows = Vec::new();
+    for case in req(doc.as_object()?, "cases")?.as_array()? {
+        let obj = case.as_object()?;
+        let get = |key: &str| req(obj, key)?.as_f64();
+        let effects = SmartCut {
+            imports: get("imports")?,
+            competitors: get("competitors")?,
+            initial: get("initial")?,
+            preferential: get("preferential")?,
+            demand: get("demand")?,
+            substitution: get("substitution")?,
+        }
+        .solve()?;
+        rows.push(JsonValue::Object(BTreeMap::from([
+            ("creation".into(), JsonValue::Number(effects.creation)),
+            (
+                "diversion_capped".into(),
+                JsonValue::Number(effects.diversion_capped),
+            ),
+            (
+                "diversion_smooth".into(),
+                JsonValue::Number(effects.diversion_smooth),
+            ),
+        ])));
+    }
+    Ok(JsonValue::Array(rows))
+}
+
 fn handle_armington(doc: &JsonValue, threads: usize) -> Result<JsonValue, TrqrooError> {
     let o = doc.as_object()?;
     let sec_arr = req(o, "sectors")?.as_array()?;
@@ -658,7 +727,21 @@ fn handle_armington(doc: &JsonValue, threads: usize) -> Result<JsonValue, Trqroo
     let mut sectors = Vec::with_capacity(sec_arr.len());
     for sv in sec_arr {
         let so = sv.as_object()?;
-        let hs6 = req(so, "hs6")?.as_str()?.to_string();
+        let (code, width) = match (so.get("hs6"), so.get("hs10")) {
+            (Some(code), None) => (code.as_str()?, 6),
+            (None, Some(code)) => (code.as_str()?, 10),
+            _ => {
+                return Err(TrqrooError::InvalidInput(
+                    "provide exactly one of hs6 and hs10".into(),
+                ))
+            }
+        };
+        if code.len() != width || !code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(TrqrooError::InvalidInput(format!(
+                "expected {width} digits, got '{code}'"
+            )));
+        }
+        let hs6 = code.to_owned();
 
         let ex_arr = req(so, "exporters")?.as_array()?;
         let mut exporters = Vec::with_capacity(ex_arr.len());
@@ -775,6 +858,10 @@ fn handle_armington(doc: &JsonValue, threads: usize) -> Result<JsonValue, Trqroo
         JsonValue::Number(sol.total_delta_cbam_revenue),
     );
     root.insert(
+        "total_delta_trq_rent".into(),
+        JsonValue::Number(sol.total_delta_trq_rent),
+    );
+    root.insert(
         "total_exporter_ps_change".into(),
         JsonValue::Number(sol.total_exporter_ps_change),
     );
@@ -795,7 +882,10 @@ fn handle_armington(doc: &JsonValue, threads: usize) -> Result<JsonValue, Trqroo
         let mut sec_outs = Vec::with_capacity(sol.sectors.len());
         for s in sol.sectors {
             let mut sm = BTreeMap::new();
-            sm.insert("hs6".into(), JsonValue::String(s.hs6));
+            sm.insert(
+                if s.hs6.len() == 10 { "hs10" } else { "hs6" }.into(),
+                JsonValue::String(s.hs6),
+            );
             sm.insert(
                 "net_global_welfare_change".into(),
                 JsonValue::Number(s.net_global_welfare_change),
@@ -831,6 +921,15 @@ fn handle_armington(doc: &JsonValue, threads: usize) -> Result<JsonValue, Trqroo
                     "trade_diversion_value".into(),
                     JsonValue::Number(f.trade_diversion_value),
                 );
+                for (name, value) in [
+                    ("delta_tariff_revenue", f.delta_tariff_revenue),
+                    ("delta_ad_cvd_revenue", f.delta_ad_cvd_revenue),
+                    ("delta_cbam_revenue", f.delta_cbam_revenue),
+                    ("delta_trq_rent", f.delta_trq_rent),
+                    ("new_value_cif", f.new_value_cif),
+                ] {
+                    fm.insert(name.into(), JsonValue::Number(value));
+                }
                 fl_outs.push(JsonValue::Object(fm));
             }
             sm.insert("flows".into(), JsonValue::Array(fl_outs));
@@ -864,6 +963,10 @@ fn reg_to_json(reg: &trqroo_core::passthrough::RegressionResult) -> JsonValue {
                 .collect(),
         ),
     );
+    m.insert(
+        "vcov".into(),
+        JsonValue::Array(reg.vcov.iter().copied().map(JsonValue::Number).collect()),
+    );
     m.insert("n_obs".into(), JsonValue::Number(reg.n_obs as f64));
     m.insert("df_fe".into(), JsonValue::Number(reg.df_fe as f64));
     m.insert("within_r2".into(), JsonValue::Number(reg.within_r2));
@@ -871,7 +974,7 @@ fn reg_to_json(reg: &trqroo_core::passthrough::RegressionResult) -> JsonValue {
     JsonValue::Object(m)
 }
 
-fn handle_passthrough(doc: &JsonValue) -> Result<JsonValue, TrqrooError> {
+fn handle_passthrough(doc: &JsonValue, inference: &str) -> Result<JsonValue, TrqrooError> {
     let o = doc.as_object()?;
     let po = req(o, "panel")?.as_object()?;
 
@@ -943,11 +1046,41 @@ fn handle_passthrough(doc: &JsonValue) -> Result<JsonValue, TrqrooError> {
     };
 
     let t0 = Instant::now();
-    let res = estimate_passthrough(&panel, domestic.as_ref())?;
+    let method = match inference {
+        "auto" => Inference::Auto,
+        "hc0" => Inference::Hc0,
+        "hc1" => Inference::Hc1,
+        "hc2" => Inference::Hc2,
+        "hc3" => Inference::Hc3,
+        "crv1" => Inference::Crv1,
+        "crv2" => Inference::Crv2,
+        "crv3" => Inference::Crv3,
+        other => {
+            let invalid = || TrqrooError::InvalidInput(format!("invalid SE method {other}"));
+            let (name, arg) = other.split_once(':').ok_or_else(invalid)?;
+            let value = arg.parse().map_err(|_| invalid())?;
+            match name {
+                "hac" => Inference::Hac(value),
+                "wild" => Inference::Wild {
+                    draws: value,
+                    seed: 1,
+                },
+                _ => return Err(invalid()),
+            }
+        }
+    };
+    let res = estimate_with_inference(&panel, domestic.as_ref(), method)?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let mut root = BTreeMap::new();
     root.insert("elapsed_ms".into(), JsonValue::Number(elapsed_ms));
+    if let Some(value) = o.get("domestic_dropped_rows") {
+        root.insert("domestic_dropped_rows".into(), value.clone());
+    }
+    if let Some(value) = o.get("dropped_rows") {
+        root.insert("dropped_rows".into(), value.clone());
+    }
+    root.insert("inference".into(), JsonValue::String(inference.into()));
     root.insert("cif_price_reg".into(), reg_to_json(&res.cif_price_reg));
     root.insert(
         "landed_price_reg".into(),

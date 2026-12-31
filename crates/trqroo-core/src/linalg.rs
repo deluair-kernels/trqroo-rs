@@ -18,8 +18,13 @@ pub fn ensure_finite(value: f64, label: &str) -> Result<f64, TrqrooError> {
 ///
 /// `a` is stored in row-major order with length `n * n`.
 pub fn solve_linear(a: &mut [f64], b: &mut [f64], n: usize) -> Result<Vec<f64>, TrqrooError> {
+    solve_in_place(a, b, n)?;
+    Ok(b.to_vec())
+}
+
+pub(crate) fn solve_in_place(a: &mut [f64], b: &mut [f64], n: usize) -> Result<(), TrqrooError> {
     if n == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
     if a.len() != n * n || b.len() != n {
         return Err(TrqrooError::InvalidInput(format!(
@@ -63,11 +68,10 @@ pub fn solve_linear(a: &mut [f64], b: &mut [f64], n: usize) -> Result<Vec<f64>, 
         }
     }
 
-    let mut x = vec![0.0; n];
     for i in (0..n).rev() {
         let mut sum = b[i];
         for j in (i + 1)..n {
-            sum -= a[i * n + j] * x[j];
+            sum -= a[i * n + j] * b[j];
         }
         let diag = a[i * n + i];
         if diag.abs() < 1e-15 || !diag.is_finite() {
@@ -75,9 +79,9 @@ pub fn solve_linear(a: &mut [f64], b: &mut [f64], n: usize) -> Result<Vec<f64>, 
                 "near-zero diagonal at row {i}"
             )));
         }
-        x[i] = sum / diag;
+        b[i] = ensure_finite(sum / diag, "linear solution")?;
     }
-    Ok(x)
+    Ok(())
 }
 
 /// Invert a dense symmetric or general `n x n` matrix `M` using partial-pivoted Gauss-Jordan.
@@ -156,6 +160,12 @@ pub fn solve_wls_qr(
     y: &[f64],
     weights: Option<&[f64]>,
 ) -> Result<WlsQrOutput, TrqrooError> {
+    if y.iter()
+        .chain(x_cols.iter().flatten())
+        .any(|v| !v.is_finite())
+    {
+        return Err(TrqrooError::InvalidInput("nonfinite QR input".into()));
+    }
     let k = x_cols.len();
     let n = y.len();
     if k == 0 {
@@ -213,19 +223,53 @@ pub fn solve_wls_qr(
         a_cols.push(wcol);
     }
 
-    // Householder QR in-place on `a_cols` and `b`.
-    let mut r_mat = vec![0.0; k * k];
-    for col_idx in 0..k {
-        let norm_sq: f64 = a_cols[col_idx][col_idx..n].iter().map(|&v| v * v).sum();
-        let norm = norm_sq.sqrt();
-        if norm < 1e-14 || !norm.is_finite() {
+    // Equilibrate units before column pivoting. Recompute trailing norms
+    // rather than downdating them by subtraction near rank loss.
+    let mut perm: Vec<_> = (0..k).collect();
+    let mut scales = Vec::with_capacity(k);
+    for (idx, col) in a_cols.iter_mut().enumerate() {
+        let scale = col.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+        if scale == 0.0 || !scale.is_finite() {
             return Err(TrqrooError::SingularSystem(format!(
-                "collinear regressor at column {col_idx} (norm={norm:.3e})"
+                "zero or invalid weighted column {idx}"
+            )));
+        }
+        for x in col {
+            *x /= scale;
+        }
+        scales.push(scale);
+    }
+    let mut r_mat = vec![0.0; k * k];
+    let mut work = vec![0.0; n];
+    let mut threshold = 0.0;
+    for col_idx in 0..k {
+        let mut pivot = col_idx;
+        let mut largest = 0.0;
+        for (j, col) in a_cols.iter().enumerate().skip(col_idx) {
+            let ss = col[col_idx..].iter().map(|v| v * v).sum::<f64>();
+            if ss > largest {
+                largest = ss;
+                pivot = j;
+            }
+        }
+        a_cols.swap(col_idx, pivot);
+        perm.swap(col_idx, pivot);
+        for i in 0..col_idx {
+            r_mat.swap(i * k + col_idx, i * k + pivot);
+        }
+        let norm = largest.sqrt();
+        if col_idx == 0 {
+            threshold = norm * (n as f64) * f64::EPSILON;
+        }
+        if norm <= threshold || !norm.is_finite() {
+            return Err(TrqrooError::SingularSystem(format!(
+                "weighted design rank {col_idx}/{k}, aliased original columns {:?}",
+                &perm[col_idx..]
             )));
         }
         let x0 = a_cols[col_idx][col_idx];
         let alpha = if x0 >= 0.0 { -norm } else { norm };
-        let mut v = vec![0.0; n - col_idx];
+        let v = &mut work[..n - col_idx];
         v[0] = x0 - alpha;
         v[1..(n - col_idx)].copy_from_slice(&a_cols[col_idx][(col_idx + 1)..n]);
         let v_norm_sq: f64 = v.iter().map(|&val| val * val).sum();
@@ -269,7 +313,7 @@ pub fn solve_wls_qr(
             s -= r_mat[i * k + j] * beta[j];
         }
         let diag = r_mat[i * k + i];
-        if diag.abs() < 1e-14 || !diag.is_finite() {
+        if diag.abs() <= threshold || !diag.is_finite() {
             return Err(TrqrooError::SingularSystem(format!(
                 "rank-deficient R matrix at column {i}"
             )));
@@ -300,6 +344,17 @@ pub fn solve_wls_qr(
         }
     }
 
+    let mut original_beta = vec![0.0; k];
+    let mut original_inv = vec![0.0; k * k];
+    for (i, &a) in perm.iter().enumerate() {
+        original_beta[a] = ensure_finite(beta[i] / scales[a], "QR coefficient")?;
+        for (j, &b) in perm.iter().enumerate() {
+            original_inv[a * k + b] =
+                ensure_finite(xtx_inv[i * k + j] / scales[a] / scales[b], "QR bread")?;
+        }
+    }
+    let beta = original_beta;
+    let xtx_inv = original_inv;
     // Compute unweighted residuals y - X beta
     let mut residuals = Vec::with_capacity(n);
     for (i, &yi) in y.iter().enumerate() {
@@ -360,6 +415,10 @@ pub fn erf_approx(x: f64) -> f64 {
         let den = (((z + B[0]) * z + B[1]) * z + B[2]) * z + B[3];
         return x * (num / den);
     }
+    sign * (1.0 - erfc_positive(ax))
+}
+
+fn erfc_positive(ax: f64) -> f64 {
     if ax < 4.0 {
         // Rational Cody approximation for erfc(x) in [0.5, 4.0]
         const C: [f64; 9] = [
@@ -392,11 +451,11 @@ pub fn erf_approx(x: f64) -> f64 {
             den = den * ax + d;
         }
         let erfc_val = (-ax * ax).exp() * (num / den);
-        return sign * (1.0 - erfc_val);
+        return erfc_val;
     }
     // Asymptotic continued fraction for erfc(|x| >= 4.0)
     if ax >= 27.0 {
-        return sign;
+        return 0.0;
     }
     const P: [f64; 6] = [
         3.053_266_349_612_323_4e-1,
@@ -417,12 +476,16 @@ pub fn erf_approx(x: f64) -> f64 {
     let num = ((((P[5] * z + P[0]) * z + P[1]) * z + P[2]) * z + P[3]) * z + P[4];
     let den = ((((z + Q[0]) * z + Q[1]) * z + Q[2]) * z + Q[3]) * z + Q[4];
     let frac_1_sqrt_pi = 0.5 * std::f64::consts::FRAC_2_SQRT_PI;
-    let erfc_val = (-ax * ax).exp() / ax * (frac_1_sqrt_pi - z * (num / den));
-    sign * (1.0 - erfc_val)
+    (-ax * ax).exp() / ax * (frac_1_sqrt_pi - z * (num / den))
 }
 
 /// Standard normal cumulative distribution function `Phi(x)`.
 #[inline]
 pub fn norm_cdf(x: f64) -> f64 {
-    0.5 * (1.0 + erf_approx(x * std::f64::consts::FRAC_1_SQRT_2))
+    let z = x * std::f64::consts::FRAC_1_SQRT_2;
+    if z < -0.5 {
+        0.5 * erfc_positive(-z)
+    } else {
+        0.5 * (1.0 + erf_approx(z))
+    }
 }

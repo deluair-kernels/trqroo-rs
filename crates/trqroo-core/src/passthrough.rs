@@ -2,6 +2,7 @@
 //! (HDFE) panel regression, 2SLS instrumental variables, cluster-robust / two-way CGM variance
 //! estimation, and structural incidence mapping (Amiti-Redding-Weinstein 2019; Fajgelbaum et al. 2020).
 
+use crate::inference::{covariance, Inference};
 use crate::linalg::solve_wls_qr;
 use crate::TrqrooError;
 use std::collections::HashMap;
@@ -127,7 +128,7 @@ pub struct PassthroughAnalysis {
     pub used_iv: bool,
 }
 
-fn remap_groups(raw: &[usize]) -> (Vec<usize>, usize) {
+pub(crate) fn remap_groups(raw: &[usize]) -> (Vec<usize>, usize) {
     let mut map: HashMap<usize, usize> = HashMap::new();
     let mut dense = Vec::with_capacity(raw.len());
     for &g in raw {
@@ -213,9 +214,9 @@ pub fn demean_hdfe(
             )));
         }
         for &wi in w {
-            if !wi.is_finite() || wi < 0.0 {
+            if !wi.is_finite() || wi <= 0.0 {
                 return Err(TrqrooError::InvalidInput(
-                    "weights must be finite and >= 0".to_string(),
+                    "weights must be finite and positive".to_string(),
                 ));
             }
         }
@@ -311,8 +312,15 @@ pub fn demean_hdfe(
             }
         }
 
-        if max_delta < 1e-12 {
+        if max_delta < 1e-12 || max_sweeps == 1 {
             break;
+        }
+        if _sweep + 1 == max_sweeps {
+            return Err(TrqrooError::ConvergenceFailure {
+                solver: "weighted HDFE",
+                iterations: max_sweeps,
+                residual: max_delta,
+            });
         }
     }
 
@@ -362,7 +370,12 @@ fn compute_vcov(
 ) -> Result<(Vec<f64>, Vec<f64>), TrqrooError> {
     let k = x_eval_cols.len();
     let n = residuals.len();
-    let dof = n.saturating_sub(k + df_fe).max(1);
+    if n <= k + df_fe || (cluster_2.is_some() && cluster_1.is_none()) {
+        return Err(TrqrooError::InvalidInput(
+            "no residual degrees of freedom or missing cluster_1".into(),
+        ));
+    }
+    let dof = n - k - df_fe;
 
     let meat_scaled = match (cluster_1, cluster_2) {
         (Some(c1), Some(c2)) => {
@@ -373,6 +386,11 @@ fn compute_vcov(
             }
             let (m1, g1) = compute_cluster_meat(x_eval_cols, residuals, weights, c1);
             let (m2, g2) = compute_cluster_meat(x_eval_cols, residuals, weights, c2);
+            if g1 < 2 || g2 < 2 {
+                return Err(TrqrooError::InvalidInput(
+                    "need two groups per clustering dimension".into(),
+                ));
+            }
             // Intersection cluster IDs
             let mut inter_map: HashMap<(usize, usize), usize> = HashMap::new();
             let mut c12 = Vec::with_capacity(n);
@@ -384,22 +402,8 @@ fn compute_vcov(
             let (m12, g12) = compute_cluster_meat(x_eval_cols, residuals, weights, &c12);
 
             let dof_adj = ((n.saturating_sub(1)) as f64) / (dof as f64);
-            let s1 = if g1 > 1 {
-                (g1 as f64 / (g1 - 1) as f64) * dof_adj
-            } else {
-                dof_adj
-            };
-            let s2 = if g2 > 1 {
-                (g2 as f64 / (g2 - 1) as f64) * dof_adj
-            } else {
-                dof_adj
-            };
-            let s12 = if g12 > 1 {
-                (g12 as f64 / (g12 - 1) as f64) * dof_adj
-            } else {
-                dof_adj
-            };
-
+            let correction = |g: usize| g as f64 / (g - 1) as f64 * dof_adj;
+            let (s1, s2, s12) = (correction(g1), correction(g2), correction(g12));
             let mut m = vec![0.0; k * k];
             for idx in 0..(k * k) {
                 m[idx] = s1 * m1[idx] + s2 * m2[idx] - s12 * m12[idx];
@@ -413,11 +417,12 @@ fn compute_vcov(
                 ));
             }
             let (mut m1, g1) = compute_cluster_meat(x_eval_cols, residuals, weights, c1);
-            let scale = if g1 > 1 {
-                (g1 as f64 / (g1 - 1) as f64) * ((n.saturating_sub(1)) as f64 / dof as f64)
-            } else {
-                (n.saturating_sub(1)) as f64 / dof as f64
-            };
+            if g1 < 2 {
+                return Err(TrqrooError::InvalidInput(
+                    "need at least two clusters".into(),
+                ));
+            }
+            let scale = (g1 as f64 / (g1 - 1) as f64) * ((n - 1) as f64 / dof as f64);
             for v in &mut m1 {
                 *v *= scale;
             }
@@ -553,11 +558,7 @@ pub fn run_hdfe_regression(
         tss += wi * y_dm[i] * y_dm[i];
         rss += wi * residuals[i] * residuals[i];
     }
-    let within_r2 = if tss > 0.0 {
-        (1.0 - rss / tss).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let within_r2 = if tss > 0.0 { 1.0 - rss / tss } else { 0.0 };
     let rmse = if sum_w > 0.0 {
         (rss / sum_w).sqrt()
     } else {
@@ -581,6 +582,16 @@ pub fn estimate_passthrough(
     panel: &PassthroughPanel,
     domestic: Option<&DomesticPricePanel>,
 ) -> Result<PassthroughAnalysis, TrqrooError> {
+    estimate_with_inference(panel, domestic, Inference::Auto)
+}
+
+/// Select inference for the four border equations. The optional domestic
+/// equation retains its own clustering specification.
+pub fn estimate_with_inference(
+    panel: &PassthroughPanel,
+    domestic: Option<&DomesticPricePanel>,
+    method: Inference,
+) -> Result<PassthroughAnalysis, TrqrooError> {
     let n = panel.d_ln_cif_price.len();
     if n < 4 {
         return Err(TrqrooError::InvalidInput(
@@ -598,63 +609,60 @@ pub fn estimate_passthrough(
         ));
     }
 
-    let x_cols = [panel.d_ln_tariff.clone(), panel.d_ln_fx.clone()];
-    let z_cols_owned = match &panel.d_ln_tariff_iv {
-        Some(iv) => {
-            if iv.len() != n {
-                return Err(TrqrooError::InvalidInput(
-                    "d_ln_tariff_iv length mismatch".to_string(),
-                ));
-            }
-            Some(vec![iv.clone(), panel.d_ln_fx.clone()])
-        }
-        None => None,
-    };
-    let z_ref = z_cols_owned.as_deref();
     let c1 = panel.cluster_1.as_deref();
     let c2 = panel.cluster_2.as_deref();
     let w = panel.weights.as_deref();
-
-    // Demean all 4 outcomes + X + optional Z in one combined HDFE pass when feasible
-    // (or run via run_hdfe_regression cleanly). To maximize speed on large panels, demean once!
-    let mut combined = Vec::with_capacity(6 + z_cols_owned.as_ref().map_or(0, |z| z.len()));
-    combined.push(panel.d_ln_cif_price.clone());
-    combined.push(panel.d_ln_landed_price.clone());
-    combined.push(panel.d_ln_quantity.clone());
-    combined.push(panel.d_ln_value.clone());
-    combined.push(x_cols[0].clone());
-    combined.push(x_cols[1].clone());
-    if let Some(zc) = z_ref {
-        combined.push(zc[0].clone());
-        combined.push(zc[1].clone());
+    if c1.is_some_and(|x| x.len() != n)
+        || c2.is_some_and(|x| x.len() != n)
+        || (c2.is_some() && (c1.is_none() || method != Inference::Auto))
+        || (c1.is_none() && method == Inference::Crv1)
+    {
+        return Err(TrqrooError::InvalidInput(
+            "invalid cluster dimensions or inference method".into(),
+        ));
+    }
+    let mut combined = vec![
+        panel.d_ln_cif_price.clone(),
+        panel.d_ln_landed_price.clone(),
+        panel.d_ln_quantity.clone(),
+        panel.d_ln_value.clone(),
+        panel.d_ln_tariff.clone(),
+        panel.d_ln_fx.clone(),
+    ];
+    if let Some(iv) = &panel.d_ln_tariff_iv {
+        combined.push(iv.clone());
     }
     let (dm, df_fe) = demean_hdfe(&combined, &panel.fe_groups, w)?;
-    let x_dm = vec![dm[4].clone(), dm[5].clone()];
-    let z_dm_opt = z_ref.map(|_| vec![dm[6].clone(), dm[7].clone()]);
-
+    if n <= df_fe + 2 {
+        return Err(TrqrooError::InvalidInput(
+            "no residual degrees of freedom".into(),
+        ));
+    }
+    let x_dm = &dm[4..6];
+    let mut fitted = Vec::new();
+    let x_eval = if panel.d_ln_tariff_iv.is_some() {
+        let z = [dm[6].clone(), dm[5].clone()];
+        let (g, _, _) = solve_wls_qr(&z, &x_dm[0], w)?;
+        fitted.push((0..n).map(|i| z[0][i] * g[0] + z[1][i] * g[1]).collect());
+        fitted.push(dm[5].clone());
+        fitted.as_slice()
+    } else {
+        x_dm
+    };
     let solve_outcome = |y_dm: &[f64]| -> Result<RegressionResult, TrqrooError> {
-        let (beta, residuals, x_eval, xtx_inv) = if let Some(ref z_dm) = z_dm_opt {
-            let mut x_hat = Vec::with_capacity(2);
-            for x_col in &x_dm {
-                let (gamma, _, _) = solve_wls_qr(z_dm, x_col, w)?;
-                let mut xh = vec![0.0; n];
-                for i in 0..n {
-                    xh[i] = z_dm[0][i] * gamma[0] + z_dm[1][i] * gamma[1];
-                }
-                x_hat.push(xh);
+        let (beta, mut residuals, xtx_inv) = solve_wls_qr(x_eval, y_dm, w)?;
+        if panel.d_ln_tariff_iv.is_some() {
+            for i in 0..n {
+                residuals[i] = y_dm[i] - x_dm[0][i] * beta[0] - x_dm[1][i] * beta[1];
             }
-            let (beta, _, xhat_inv) = solve_wls_qr(&x_hat, y_dm, w)?;
-            let mut res = Vec::with_capacity(n);
-            for (i, &yi) in y_dm.iter().enumerate() {
-                res.push(yi - (x_dm[0][i] * beta[0] + x_dm[1][i] * beta[1]));
+        }
+        let (vcov, std_errors) = match method {
+            Inference::Auto | Inference::Crv1 => {
+                compute_vcov(x_eval, &residuals, &xtx_inv, w, c1, c2, df_fe)?
             }
-            (beta, res, x_hat, xhat_inv)
-        } else {
-            let (beta, res, xtx_inv) = solve_wls_qr(&x_dm, y_dm, w)?;
-            (beta, res, x_dm.clone(), xtx_inv)
+            Inference::Hc1 => compute_vcov(x_eval, &residuals, &xtx_inv, w, None, None, df_fe)?,
+            other => covariance(other, x_eval, &residuals, &xtx_inv, w, c1)?,
         };
-
-        let (vcov, std_errors) = compute_vcov(&x_eval, &residuals, &xtx_inv, w, c1, c2, df_fe)?;
         let mut tss = 0.0;
         let mut rss = 0.0;
         let mut sum_w = 0.0;
@@ -664,11 +672,7 @@ pub fn estimate_passthrough(
             tss += wi * y_dm[i] * y_dm[i];
             rss += wi * residuals[i] * residuals[i];
         }
-        let within_r2 = if tss > 0.0 {
-            (1.0 - rss / tss).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let within_r2 = if tss > 0.0 { 1.0 - rss / tss } else { 0.0 };
         let rmse = if sum_w > 0.0 {
             (rss / sum_w).sqrt()
         } else {

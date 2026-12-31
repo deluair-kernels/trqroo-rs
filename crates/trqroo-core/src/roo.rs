@@ -230,6 +230,71 @@ fn effective_pta_cost(inp: &InputComponent) -> f64 {
     }
 }
 
+// For focused RVC both constraints are dollar reductions. Conditional on
+// the dollars switched in their intersection, each bucket is fractional
+// knapsack. The sum of the three costs is linear between prefix breakpoints.
+fn focused_switches(
+    spec: &RooProductSpec,
+    base: &[bool],
+    passes: &[bool],
+    ctc: f64,
+    focus: f64,
+    shares: &mut [f64],
+) {
+    let mut buckets: [Vec<(usize, f64, f64)>; 3] = Default::default();
+    for (i, input) in spec.inputs.iter().enumerate() {
+        let value = input.value_row;
+        if base[i] || !input.switchable || value == 0.0 {
+            continue;
+        }
+        let bucket = match (passes[i], input.focused_material) {
+            (false, false) => 0,
+            (true, true) => 1,
+            (false, true) => 2,
+            (true, false) => continue,
+        };
+        buckets[bucket].push((i, value, effective_pta_cost(input) / value - 1.0));
+    }
+    let mut points = vec![0.0, ctc, focus];
+    for (b, items) in buckets.iter_mut().enumerate() {
+        items.sort_by(|a, b| a.2.total_cmp(&b.2));
+        let mut sum = 0.0;
+        for &(_, value, _) in items.iter() {
+            sum += value;
+            points.push(match b {
+                0 => ctc - sum,
+                1 => focus - sum,
+                _ => sum,
+            });
+        }
+    }
+    let mut trial = vec![0.0; shares.len()];
+    let mut best = f64::INFINITY;
+    for shared in points.into_iter().filter(|x| *x >= 0.0) {
+        trial.fill(0.0);
+        let mut cost = 0.0;
+        for (items, mut need) in buckets.iter().zip([ctc - shared, focus - shared, shared]) {
+            for &(i, value, penalty) in items {
+                if need <= 0.0 {
+                    break;
+                }
+                let take = value.min(need);
+                trial[i] = take / value;
+                cost += penalty * take;
+                need -= take;
+            }
+            if need > 1e-12 {
+                cost = f64::INFINITY;
+                break;
+            }
+        }
+        if cost < best {
+            best = cost;
+            shares.copy_from_slice(&trial);
+        }
+    }
+}
+
 /// Evaluate ROO compliance, Conconi et al. (2018) input-sourcing distortion, and endogenous PUR.
 pub fn evaluate_roo(spec: &RooProductSpec) -> Result<RooEvaluation, TrqrooError> {
     if !spec.adjusted_value.is_finite() || spec.adjusted_value <= 0.0 {
@@ -342,6 +407,30 @@ pub fn evaluate_roo(spec: &RooProductSpec) -> Result<RooEvaluation, TrqrooError>
     let mut current_ctc_fail = ctc_fail_vnm0;
     let de_minimis_cap = spec.de_minimis_share * spec.adjusted_value;
 
+    if spec.rvc_method == RvcMethod::FocusedValue
+        && !ctc_passed_unconstrained
+        && rvc_unconstrained < spec.rvc_threshold
+    {
+        focused_switches(
+            spec,
+            &base_is_pta,
+            &ctc_ok_flags,
+            ctc_fail_vnm0 - de_minimis_cap,
+            vnm_focused0 - spec.adjusted_value * (1.0 - spec.rvc_threshold),
+            &mut switch_shares,
+        );
+        for (i, inp) in spec.inputs.iter().enumerate() {
+            let reduction = inp.value_row * switch_shares[i];
+            if !ctc_ok_flags[i] {
+                current_ctc_fail -= reduction;
+            }
+            if inp.focused_material {
+                current_vnm_focused -= reduction;
+            }
+            current_vnm -= reduction;
+            current_vom += switch_shares[i] * effective_pta_cost(inp);
+        }
+    }
     if current_ctc_fail > de_minimis_cap + 1e-12 {
         let mut ctc_candidates: Vec<(usize, f64)> = Vec::new();
         for (i, inp) in spec.inputs.iter().enumerate() {
@@ -470,6 +559,7 @@ pub fn evaluate_roo(spec: &RooProductSpec) -> Result<RooEvaluation, TrqrooError>
 
     let (breakeven_export_value, pur_shipment_share, pur_value_share) =
         if !compliance_feasible || net_preference_margin <= 0.0 {
+            eval_pur_shares(&spec.firm_distribution, 0.0)?;
             (f64::INFINITY, 0.0, 0.0)
         } else {
             let v_star = spec.fixed_cert_cost / net_preference_margin;
@@ -534,8 +624,8 @@ fn eval_pur_shares(dist: &FirmSizeDist, v_star: f64) -> Result<(f64, f64), Trqro
                 return Ok((1.0, 1.0));
             }
             let z = (v_star.ln() - *mu) / *sigma;
-            let ship_share = 1.0 - norm_cdf(z);
-            let val_share = 1.0 - norm_cdf(z - *sigma);
+            let ship_share = norm_cdf(-z);
+            let val_share = norm_cdf(*sigma - z);
             Ok((ship_share.clamp(0.0, 1.0), val_share.clamp(0.0, 1.0)))
         }
         FirmSizeDist::Empirical { values } => {

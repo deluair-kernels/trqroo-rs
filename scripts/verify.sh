@@ -15,7 +15,7 @@ fi
 
 echo "[2/5] Running zero-leakage scan..."
 python3 - <<'PY'
-import pathlib, re, sys
+import pathlib, re, sys, subprocess
 
 root = pathlib.Path(".")
 u_prefix = "/" + "".join(["U", "s", "e", "r", "s", "/"])
@@ -30,12 +30,17 @@ local_names = [
 ]
 email_re = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
-skip_dirs = {"target", ".git", "__pycache__", ".venv", ".pytest_cache"}
+junk = {".status", ".prompt.txt", ".runner.sh", ".run.log", ".events.jsonl", ".last.md"}
 violations = []
 
-for path in root.rglob("*"):
-    if any(part in skip_dirs for part in path.parts):
-        continue
+files = subprocess.check_output(["git","ls-files","-z","--cached","--others","--exclude-standard"]).decode()
+for name in filter(None, files.split("\0")):
+    path=root/name
+    if (path.name in junk or path.suffix in {".DONE",".dta",".log"} or
+        {"target","__pycache__"}.intersection(path.parts)):
+        violations.append(f"runner or build artifact: {name}")
+    if path.is_file() and path.stat().st_size>3_000_000:
+        violations.append(f"oversize file: {name}")
     if not path.is_file():
         continue
     try:
@@ -57,7 +62,7 @@ PY
 
 echo "[3/5] Checking Rust formatting, lints, purity, and release tests..."
 python3 - <<'PY'
-import pathlib, re, sys
+import pathlib, re, sys, subprocess
 
 for crate_src in ["crates/trqroo-core/src", "crates/trqroo-cli/src"]:
     for path in pathlib.Path(crate_src).glob("*.rs"):
@@ -81,32 +86,19 @@ PY
 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --release
+cargo test --locked --workspace --release
 
 echo "[4/5] Running Ruff lints and live benchmark/parity check (idempotent)..."
-uvx ruff check --no-cache benchmarks/
-uv run --with numpy,scipy benchmarks/run_benchmarks.py --check
+export UV_CACHE_DIR="${UV_CACHE_DIR:-${TMPDIR:-/tmp}/trqroo-uv}"
+uvx --system-certs ruff check --no-cache benchmarks/
+PYTHON="${TRQROO_PYTHON:-/tmp/sota-venv/bin/python}"
+if [[ ! -x "$PYTHON" ]]; then PYTHON=python3; fi
+"$PYTHON" benchmarks/run_benchmarks.py --check
 
-echo "[5/5] Verifying committed benchmark receipt and parity tolerances..."
-python3 - <<'PY'
-import json, math, pathlib
-
-data = json.loads(pathlib.Path("benchmarks/results.json").read_text(encoding="utf-8"))
-rust_ms = data["engines"]["rust_m5"]["median_ms"]
-py_ms = data["engines"]["python_m5"]["median_ms"]
-assert math.isfinite(rust_ms) and rust_ms > 0.0
-assert math.isfinite(py_ms) and py_ms > 0.0
-
-p = data["parity"]
-assert p["max_rel_diff"] <= 1e-8, f"max_rel_diff too large: {p['max_rel_diff']}"
-assert p["trq_kkt_residual_max"] <= 1e-8, f"TRQ KKT residual too large: {p['trq_kkt_residual_max']}"
-assert p["trq_vs_scipy_max_abs_diff"] <= 1e-8, f"TRQ vs SciPy diff too large: {p['trq_vs_scipy_max_abs_diff']}"
-assert p["multi_trq_kkt_residual_max"] <= 1e-8, f"Multi-TRQ KKT residual too large: {p['multi_trq_kkt_residual_max']}"
-assert p["multi_trq_vs_scipy_max_abs_diff"] <= 1e-6, f"Multi-TRQ vs SciPy diff too large: {p['multi_trq_vs_scipy_max_abs_diff']}"
-assert p["fill_rate_mle_vs_scipy_max_abs_diff"] <= 1e-3, f"Fill-rate MLE diff too large: {p['fill_rate_mle_vs_scipy_max_abs_diff']}"
-assert p["roo_vs_scipy_max_abs_diff"] <= 1e-10, f"ROO vs SciPy diff too large: {p['roo_vs_scipy_max_abs_diff']}"
-assert p["armington_market_clearing_residual_max"] <= 1e-8, f"Armington residual too large: {p['armington_market_clearing_residual_max']}"
-assert p["passthrough_vs_numpy_max_abs_diff"] <= 1e-10, f"Passthrough diff too large: {p['passthrough_vs_numpy_max_abs_diff']}"
-assert p["passthrough_landed_identity_gap"] <= 1e-12, f"Passthrough identity gap too large: {p['passthrough_landed_identity_gap']}"
-print("All 5 verification gates PASSED.")
-PY
+echo "[5/5] Checking diffs and runner exclusions..."
+git diff --check
+git diff --cached --check
+for name in .status .prompt.txt .runner.sh .run.log .events.jsonl .last.md trqroo-rs.SOTA2.DONE target/example __pycache__/example run.log temp.dta; do
+  git check-ignore -q "$name"
+done
+echo "All 5 verification gates PASSED."

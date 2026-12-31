@@ -1,49 +1,198 @@
 {
-  "repo": "trqroo-rs",
-  "crate": "trqroo",
-  "domain": "macro-trade",
-  "measured_at_utc": "2026-12-31T00:53:40Z",
-  "primary_host": "m5",
-  "engines": {
-    "rust_m5": {
-      "median_ms": 80.593,
-      "scale_ms_median": 80.593,
-      "peak_rss_mib": 95.77
+  "measured_at_utc": "2026-12-31T03:59:06+00:00",
+  "host": {
+    "os": "macOS-27.3.1-arm64-arm-64bit",
+    "architecture": "arm64",
+    "cpu": "Apple M5 Max",
+    "logical_cpus": 18,
+    "memory_bytes": 38654705664
+  },
+  "versions": {
+    "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+    "cargo": "cargo 1.98.1 (797e8a9bc 2026-08-05)",
+    "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+    "python": "3.12.14",
+    "numpy": "2.6.0",
+    "scipy": "1.18.1",
+    "Rscript": null
+  },
+  "kernel": "single-origin TRQ Armington, sigma=2, demand=-1",
+  "columns": [
+    "price_ratio",
+    "quantity",
+    "other_change",
+    "rent",
+    "revenue_change",
+    "consumer_surplus_change"
+  ],
+  "flags": {
+    "clang": [
+      "-O3",
+      "-mcpu=native",
+      "-pthread",
+      "-std=c11"
+    ],
+    "rust": "--release -C target-cpu=native"
+  },
+  "data": {
+    "source_rows": 216,
+    "cross_region_rows": 180,
+    "markets": 36,
+    "total_usd_tn": "166.488551956372972",
+    "cross_region_usd_tn": "13.792821981501620",
+    "within_region_usd_tn": "152.695729974871352",
+    "by_sector_usd_tn": {
+      "AGR": "0.292649135899999",
+      "ENE": "1.481802243200020",
+      "HMF": "3.603109698800494",
+      "LMF": "3.229434203500090",
+      "SRV": "2.618044170100721",
+      "TRN": "2.567782530000296"
     },
-    "python_m5": {
-      "median_ms": 1168.458,
-      "scale_ms_median": 1168.458,
-      "peak_rss_mib": 144.22
+    "sha256": {
+      "oecd_icio_2020_sam_bilateral.csv": "cfed737c84b0fb15d48238a2fec5e2150dc99b8edbd231bad2ccc16006853e2d",
+      "oecd_icio_2020_sam_factors_fd.csv": "3b5733e2811e5735516a87c51a308263439dcaac72c8cf81d107a486ce683153"
+    },
+    "workload_sha256": "dd72abf78865f1d01a7762af454401111812a433a32901360f3f27e9f07e851b",
+    "quota_share": "16/50 through 55/50, step 1/50",
+    "over_duty_increment": "1/100 through 40/100, step 1/100",
+    "scenarios_per_flow": 1600,
+    "scenario_rows": 288000
+  },
+  "regimes": {
+    "under": 36000,
+    "over": 144510,
+    "binding": 107490
+  },
+  "engines": {
+    "numpy": {
+      "workers": 1,
+      "samples_ns": [
+        3831416,
+        3800833,
+        3774250,
+        3847959,
+        3765625,
+        3834959,
+        3789458,
+        3785041,
+        3826875
+      ],
+      "median_ms": 3.800833,
+      "checksum_means": [
+        1.1239731821908865,
+        0.0624964985386306,
+        0.007550139682160935,
+        0.005426619896476119,
+        0.0011535306688524526,
+        -0.00789625321560404
+      ],
+      "max_abs_by_column": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "max_abs": 0.0,
+      "max_abs_vs_rust": 2.220446049250313e-16,
+      "speedup_rust": 19.925730013106158,
+      "checksum_max_abs": 8.673617379884035e-19
+    },
+    "clang": {
+      "workers": 8,
+      "samples_ns": [
+        249000,
+        299000,
+        256000,
+        255000,
+        256000,
+        252000,
+        270000,
+        262000,
+        269000
+      ],
+      "median_ms": 0.256,
+      "checksum_means": [
+        1.1239731821908865,
+        0.0624964985386306,
+        0.007550139682160935,
+        0.00542661989647612,
+        0.0011535306688524522,
+        -0.00789625321560404
+      ],
+      "max_abs_by_column": [
+        0.0,
+        2.220446049250313e-16,
+        4.163336342344337e-17,
+        4.163336342344337e-17,
+        8.88178419700125e-17,
+        2.7755575615628914e-17
+      ],
+      "max_abs": 2.220446049250313e-16,
+      "max_abs_vs_rust": 2.220446049250313e-16,
+      "speedup_rust": 1.3420707732634338,
+      "checksum_max_abs": 0.0
+    },
+    "rust": {
+      "workers": 8,
+      "samples_ns": [
+        203417,
+        191833,
+        190750,
+        190833,
+        188834,
+        214167,
+        182958,
+        189416,
+        188625
+      ],
+      "median_ms": 0.19075,
+      "checksum_means": [
+        1.1239731821908865,
+        0.0624964985386306,
+        0.007550139682160935,
+        0.00542661989647612,
+        0.0011535306688524522,
+        -0.00789625321560404
+      ],
+      "max_abs_by_column": [
+        2.220446049250313e-16,
+        2.220446049250313e-16,
+        5.3362146774565436e-17,
+        5.787814731927907e-17,
+        8.88178419700125e-17,
+        8.326672684688674e-17
+      ],
+      "max_abs": 2.220446049250313e-16,
+      "max_abs_vs_rust": 0.0,
+      "speedup_rust": 1.0,
+      "checksum_max_abs": 0.0
     }
   },
-  "speedups": {
-    "rust_vs_python": 14.5,
-    "rust_vs_python_full_suite": 12.16
-  },
-  "parity": {
-    "max_abs_diff": 3.756e-10,
-    "max_rel_diff": 3.756e-10,
-    "trq_kkt_residual_max": 3.229e-11,
-    "trq_vs_scipy_max_abs_diff": 1.637e-11,
-    "multi_trq_kkt_residual_max": 4.924e-13,
-    "multi_trq_vs_scipy_max_abs_diff": 3.756e-10,
-    "fill_rate_mle_vs_scipy_max_abs_diff": 2.482e-08,
-    "roo_vs_scipy_max_abs_diff": 1.887e-15,
-    "armington_market_clearing_residual_max": 1.489e-11,
-    "armington_ev_abs_diff": 3.956e-11,
-    "armington_ev_rel_diff": 5.42e-14,
-    "passthrough_vs_numpy_max_abs_diff": 1.732e-14,
-    "passthrough_landed_identity_gap": 7.772e-15
-  },
-  "breakdown_ms": {
-    "trq_250_rust_ms": 4.368,
-    "trq_250_python_ms": 1.745,
-    "roo_250_rust_ms": 5.163,
-    "roo_250_python_ms": 0.833,
-    "armington_2000hs6_rust_ms": 80.593,
-    "armington_2000hs6_python_ms": 1168.458,
-    "passthrough_ols_6000obs_rust_ms": 5.787,
-    "passthrough_iv_dom_6000obs_rust_ms": 6.557,
-    "passthrough_iv_dom_6000obs_python_ms": 4.564
+  "limit": 1e-10,
+  "solver_parity": {
+    "hc0": 8.326672684688674e-17,
+    "hc1": 2.7755575615628914e-17,
+    "hc2": 8.326672684688674e-17,
+    "hc3": 6.938893903907228e-17,
+    "hac:3": 1.1102230246251565e-16,
+    "crv1": 9.71445146547012e-17,
+    "crv2": 1.1102230246251565e-16,
+    "crv3": 8.326672684688674e-17,
+    "wild:199": 9.71445146547012e-17,
+    "smart": 2.7755575615628914e-17,
+    "trq": 1.2676082405960187e-11,
+    "trq_kkt": 1.8417267710901797e-11,
+    "multi_trq": 1.4210854715202004e-14,
+    "multi_kkt": 4.924246774229424e-13,
+    "fill_mle": 2.220446049250313e-15,
+    "roo": 2.1094237467877974e-15,
+    "armington_max_residual": 5.968558980384842e-13,
+    "armington_ev_abs": 6.59383658785373e-12,
+    "armington_ev_rel": 9.033408152981355e-15,
+    "passthrough": 7.993605777301127e-15,
+    "landed_identity": 1.2212453270876722e-15
   }
 }

@@ -368,6 +368,11 @@ impl<'a> Parser<'a> {
         let val: f64 = s
             .parse()
             .map_err(|_| TrqrooError::JsonError(format!("invalid number '{s}'")))?;
+        if !val.is_finite() {
+            return Err(TrqrooError::JsonError(
+                "number outside finite f64 range".into(),
+            ));
+        }
         Ok(JsonValue::Number(val))
     }
 

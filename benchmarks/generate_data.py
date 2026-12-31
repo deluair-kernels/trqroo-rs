@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic seeded workload generator for trqroo-rs parity and scale benchmarks."""
+"""Generated equation checks only. No timing workload uses these fixtures."""
 
 from __future__ import annotations
 

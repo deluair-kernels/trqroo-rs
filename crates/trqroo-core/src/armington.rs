@@ -1,9 +1,9 @@
 //! Multi-thousand-HS6 simultaneous bilateral Armington import demand + CET
 //! (Constant Elasticity of Transformation) export supply partial equilibrium engine
 //! with compound/specific duties, AD/CVD duties, CBAM border carbon charges,
-//! WITS-SMART trade creation/diversion, and exact EV/CV/PS welfare decomposition.
+//! volume and sourcing decomposition, and quasi-linear welfare.
 
-use crate::linalg::solve_linear;
+use crate::linalg::solve_in_place;
 use crate::TrqrooError;
 
 /// Carbon Border Adjustment Mechanism (CBAM) parameters on a bilateral trade flow.
@@ -113,7 +113,7 @@ pub struct ImporterDemandParams {
 /// Single HS6/HS10 product-line bilateral trade market specification.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hs6Sector {
-    /// Product code (e.g. `"870323"`).
+    /// HS6 or HS10 product identifier, preserving leading zeros.
     pub hs6: String,
     /// Export supply specifications for each exporter.
     pub exporters: Vec<ExporterSupplyParams>,
@@ -146,13 +146,13 @@ pub struct BilateralFlowOutcome {
     pub base_value_cif: f64,
     /// Post-shock CIF import value.
     pub new_value_cif: f64,
-    /// WITS-SMART trade creation component (in physical units, `tc + td == new_quantity - base_quantity`).
+    /// Composite volume effect component (in physical units, `tc + td == new_quantity - base_quantity`).
     pub trade_creation_qty: f64,
-    /// WITS-SMART trade diversion / substitution component (in physical units).
+    /// Sourcing effect / substitution component (in physical units).
     pub trade_diversion_qty: f64,
-    /// WITS-SMART trade creation valued at baseline landed prices.
+    /// Composite volume effect valued at baseline landed prices.
     pub trade_creation_value: f64,
-    /// WITS-SMART trade diversion valued at baseline landed prices.
+    /// Sourcing effect valued at baseline landed prices.
     pub trade_diversion_value: f64,
     /// Post-shock ad-valorem + specific tariff revenue.
     pub new_tariff_revenue: f64,
@@ -264,6 +264,8 @@ pub struct PortfolioSolution {
     pub total_delta_ad_cvd_revenue: f64,
     /// Total change in CBAM border carbon revenue.
     pub total_delta_cbam_revenue: f64,
+    /// Total change in quota rent collected across flows.
+    pub total_delta_trq_rent: f64,
     /// Total change in exporter producer surplus.
     pub total_exporter_ps_change: f64,
     /// Total change in domestic producer surplus.
@@ -303,7 +305,7 @@ fn ces_power_integral(base_exp: f64, p0: f64, p1: f64, elas: f64) -> f64 {
         let mid = 0.5 * (p0.ln() + p1.ln());
         base_exp * (p0 / p1).ln() * (1.0 + one_plus_e * mid)
     } else {
-        base_exp * (p0.powf(one_plus_e) - p1.powf(one_plus_e)) / one_plus_e
+        -base_exp * p0.powf(one_plus_e) * (one_plus_e * (p1 / p0).ln()).exp_m1() / one_plus_e
     }
 }
 
@@ -367,16 +369,20 @@ pub fn solve_hs6_sector(sector: &Hs6Sector) -> Result<Hs6Solution, TrqrooError> 
             || f.base_fob_price <= 0.0
             || !f.cif_margin.is_finite()
             || f.cif_margin < 0.0
-            || f.base_ad_valorem < 0.0
-            || f.shock_ad_valorem < 0.0
-            || f.base_specific < 0.0
-            || f.shock_specific < 0.0
-            || f.base_ad_cvd_ad_valorem < 0.0
-            || f.shock_ad_cvd_ad_valorem < 0.0
-            || f.base_ad_cvd_specific < 0.0
-            || f.shock_ad_cvd_specific < 0.0
-            || f.trq_wedge_base < 0.0
-            || f.trq_wedge_shock < 0.0
+            || [
+                f.base_ad_valorem,
+                f.shock_ad_valorem,
+                f.base_specific,
+                f.shock_specific,
+                f.base_ad_cvd_ad_valorem,
+                f.shock_ad_cvd_ad_valorem,
+                f.base_ad_cvd_specific,
+                f.shock_ad_cvd_specific,
+                f.trq_wedge_base,
+                f.trq_wedge_shock,
+            ]
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.0)
         {
             return Err(TrqrooError::InvalidInput(format!(
                 "invalid flow {k} values in sector '{}'",
@@ -403,7 +409,7 @@ pub fn solve_hs6_sector(sector: &Hs6Sector) -> Result<Hs6Solution, TrqrooError> 
     }
 
     for (j, &e0) in imp_e0.iter().enumerate() {
-        if e0 <= 0.0 {
+        if !e0.is_finite() || e0 <= 0.0 {
             return Err(TrqrooError::InvalidInput(format!(
                 "importer {j} has zero active flows in sector '{}'",
                 sector.hs6
@@ -411,7 +417,7 @@ pub fn solve_hs6_sector(sector: &Hs6Sector) -> Result<Hs6Solution, TrqrooError> 
         }
     }
     for (i, &r0) in exp_r0.iter().enumerate() {
-        if r0 <= 0.0 {
+        if !r0.is_finite() || r0 <= 0.0 {
             return Err(TrqrooError::InvalidInput(format!(
                 "exporter {i} has zero active flows in sector '{}'",
                 sector.hs6
@@ -469,21 +475,48 @@ pub fn solve_hs6_sector(sector: &Hs6Sector) -> Result<Hs6Solution, TrqrooError> 
     // State vector x = log price ratios (initialized at 0.0 = baseline prices)
     let mut x = vec![0.0_f64; var_count];
 
-    struct SectorEval {
-        res: Vec<f64>,
-        jac: Vec<f64>,
-        qd: Vec<f64>,
-        p_fob: Vec<f64>,
-        p_l: Vec<f64>,
-        pm: Vec<f64>,
-        p_top: Vec<f64>,
-    }
+    let mut p_fob = vec![0.0; n_flows];
+    let mut p_l = vec![0.0; n_flows];
+    let mut psi = vec![0.0; n_flows]; // d ln(p_landed) / d x_flow
+    let mut pm = vec![1.0; n_imp];
+    let mut p_top = vec![1.0; n_imp];
+    let mut p_dom = vec![1.0; n_imp];
+    let mut sm = vec![0.0; n_flows];
+    let mut theta_m_curr = vec![1.0; n_imp];
+    let mut theta_d_curr = vec![0.0; n_imp];
+    let mut qd = vec![0.0; n_flows];
+    let mut ps = vec![1.0; n_exp];
+    let mut ss = vec![0.0; n_flows];
+    let mut qs = vec![0.0; n_flows];
+    let mut res = vec![0.0; var_count];
 
-    // Helper evaluating excess demands, indices, and exact analytical Jacobian
-    let eval_system = |state: &[f64], need_jac: bool| -> Result<SectorEval, TrqrooError> {
-        let mut p_fob = vec![0.0; n_flows];
-        let mut p_l = vec![0.0; n_flows];
-        let mut psi = vec![0.0; n_flows]; // d ln(p_landed) / d x_flow
+    let mut jac = vec![0.0; var_count * var_count];
+    let mut step = vec![0.0; var_count];
+    let mut cand = vec![0.0; var_count];
+    let mut scale = vec![1.0; var_count];
+    for (i, ex) in sector.exporters.iter().enumerate() {
+        if exp_is_common[i] && ex.supply_elasticity.is_finite() {
+            scale[flow_var_idx[exp_flows[i][0]]] = exp_flows[i].iter().map(|&k| q0[k]).sum();
+        } else if !exp_is_common[i] {
+            for &k in &exp_flows[i] {
+                scale[flow_var_idx[k]] = q0[k];
+            }
+            if let Some(v) = inf_cet_var_idx[i] {
+                scale[v] = exp_r0[i];
+            }
+        }
+    }
+    for (j, im) in sector.importers.iter().enumerate() {
+        if let Some(v) = dom_var_idx[j] {
+            if im.domestic_supply_elasticity.is_finite() {
+                scale[v] = im.domestic_supply_value;
+            }
+        }
+    }
+    let mut eval_system = |state: &[f64],
+                           res: &mut [f64],
+                           mut derivative: Option<&mut [f64]>|
+     -> Result<(), TrqrooError> {
         for (k, f) in sector.flows.iter().enumerate() {
             let xk = state[flow_var_idx[k]].clamp(-15.0, 15.0);
             let pf = f.base_fob_price * xk.exp();
@@ -499,12 +532,6 @@ pub fn solve_hs6_sector(sector: &Hs6Sector) -> Result<Hs6Solution, TrqrooError> 
         }
 
         // Importer price indices P^M_j and P^top_j
-        let mut pm = vec![1.0; n_imp];
-        let mut p_top = vec![1.0; n_imp];
-        let mut p_dom = vec![1.0; n_imp];
-        let mut sm = vec![0.0; n_flows];
-        let mut theta_m_curr = vec![1.0; n_imp];
-        let mut theta_d_curr = vec![0.0; n_imp];
 
         for (j, im) in sector.importers.iter().enumerate() {
             let sig = im.armington_sigma;
@@ -556,7 +583,6 @@ pub fn solve_hs6_sector(sector: &Hs6Sector) -> Result<Hs6Solution, TrqrooError> 
         }
 
         // Bilateral demand quantities qD_k
-        let mut qd = vec![0.0; n_flows];
         for (k, f) in sector.flows.iter().enumerate() {
             let j = f.importer_idx;
             let im = &sector.importers[j];
@@ -573,9 +599,6 @@ pub fn solve_hs6_sector(sector: &Hs6Sector) -> Result<Hs6Solution, TrqrooError> 
         }
 
         // Exporter CET price indices P^S_i and supplies qS_k
-        let mut ps = vec![1.0; n_exp];
-        let mut ss = vec![0.0; n_flows];
-        let mut qs = vec![0.0; n_flows];
         for (i, ex) in sector.exporters.iter().enumerate() {
             if exp_is_common[i] {
                 let xi = state[flow_var_idx[exp_flows[i][0]]].clamp(-15.0, 15.0);
@@ -590,17 +613,22 @@ pub fn solve_hs6_sector(sector: &Hs6Sector) -> Result<Hs6Solution, TrqrooError> 
                 }
             } else {
                 let omega = ex.cet_elasticity;
+                let shift = exp_flows[i]
+                    .iter()
+                    .map(|&k| state[flow_var_idx[k]])
+                    .fold(f64::NEG_INFINITY, f64::max);
                 let mut denom = 0.0;
                 for &k in &exp_flows[i] {
                     let xk = state[flow_var_idx[k]].clamp(-15.0, 15.0);
-                    let w = gamma0[k] * ((1.0 + omega) * xk).exp();
+                    let w = gamma0[k] * ((1.0 + omega) * (xk - shift)).exp();
                     ss[k] = w;
                     denom += w;
                 }
                 for &k in &exp_flows[i] {
                     ss[k] /= denom;
                 }
-                ps[i] = denom.powf(1.0 / (1.0 + omega));
+                let log_ps = shift + denom.ln() / (1.0 + omega);
+                ps[i] = log_ps.exp();
                 for &k in &exp_flows[i] {
                     let xk = state[flow_var_idx[k]].clamp(-15.0, 15.0);
                     if let Some(sv) = inf_cet_var_idx[i] {
@@ -608,14 +636,13 @@ pub fn solve_hs6_sector(sector: &Hs6Sector) -> Result<Hs6Solution, TrqrooError> 
                         qs[k] = q0[k] * (omega * xk + ui).exp();
                     } else {
                         qs[k] =
-                            q0[k] * (omega * xk).exp() * ps[i].powf(ex.supply_elasticity - omega);
+                            q0[k] * (omega * (xk - log_ps) + ex.supply_elasticity * log_ps).exp();
                     }
                 }
             }
         }
 
         // Residual vector
-        let mut res = vec![0.0; var_count];
         for (i, ex) in sector.exporters.iter().enumerate() {
             if exp_is_common[i] {
                 let col = flow_var_idx[exp_flows[i][0]];
@@ -652,13 +679,8 @@ pub fn solve_hs6_sector(sector: &Hs6Sector) -> Result<Hs6Solution, TrqrooError> 
             }
         }
 
-        let mut jac = if need_jac {
-            vec![0.0; var_count * var_count]
-        } else {
-            Vec::new()
-        };
-
-        if need_jac {
+        if let Some(jac) = derivative.as_deref_mut() {
+            jac.fill(0.0);
             // Demand derivatives: for each flow k in importer j
             for (k, f) in sector.flows.iter().enumerate() {
                 let j = f.importer_idx;
@@ -753,99 +775,80 @@ pub fn solve_hs6_sector(sector: &Hs6Sector) -> Result<Hs6Solution, TrqrooError> 
             }
         }
 
-        Ok(SectorEval {
-            res,
-            jac,
-            qd,
-            p_fob,
-            p_l,
-            pm,
-            p_top,
-        })
+        if qd
+            .iter()
+            .chain(ps.iter())
+            .chain(res.iter())
+            .any(|v| !v.is_finite())
+        {
+            return Err(TrqrooError::InvalidInput(
+                "nonfinite Armington evaluation".into(),
+            ));
+        }
+        if let Some(jac) = derivative {
+            for (row, &unit) in jac.chunks_exact_mut(var_count).zip(&scale) {
+                for v in row {
+                    *v /= unit;
+                }
+            }
+        }
+        Ok(())
     };
 
-    // Scale tolerance relative to baseline flow quantities
-    let scale_ref = q0.iter().fold(1.0_f64, |acc, &v| acc.max(v));
-    let abs_tol = 1e-13 * scale_ref;
-    let mut iterations = 0usize;
-
+    let norm = |r: &[f64]| {
+        r.iter()
+            .zip(&scale)
+            .map(|(v, u)| (v / u).abs())
+            .fold(0.0_f64, f64::max)
+    };
+    let mut iterations = 0;
     for iter in 0..80 {
-        iterations = iter;
-        let ev = eval_system(&x, true)?;
-        let res = ev.res;
-        let mut jac = ev.jac;
-        let max_res = res.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-        if max_res <= abs_tol {
+        eval_system(&x, &mut res, Some(&mut jac))?;
+        let err = norm(&res);
+        if err <= 4e-15 {
             break;
         }
-        let norm_sq: f64 = res.iter().map(|v| v * v).sum();
-        let mut rhs: Vec<f64> = res.iter().map(|v| -v).collect();
-        let step = match solve_linear(&mut jac, &mut rhs, var_count) {
-            Ok(s) => s,
-            Err(_) => {
-                // Fallback Levenberg-Marquardt step
-                let mut j2 = eval_system(&x, true)?.jac;
-                for d in 0..var_count {
-                    j2[d * var_count + d] += 1e-6 * scale_ref;
-                }
-                let mut rhs2: Vec<f64> = res.iter().map(|v| -v).collect();
-                solve_linear(&mut j2, &mut rhs2, var_count)?
+        for d in 0..var_count {
+            step[d] = -res[d] / scale[d];
+        }
+        if solve_in_place(&mut jac, &mut step, var_count).is_err() {
+            eval_system(&x, &mut res, Some(&mut jac))?;
+            for d in 0..var_count {
+                jac[d * var_count + d] += 1e-6;
+                step[d] = -res[d] / scale[d];
             }
-        };
-
-        // Damped backtracking line search
-        let step_max = step.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-        let mut alpha = if step_max > 2.0 { 2.0 / step_max } else { 1.0 };
+            solve_in_place(&mut jac, &mut step, var_count)?;
+        }
+        let step_max = step.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let mut alpha = (2.0 / step_max).min(1.0);
         let mut accepted = false;
         for _ in 0..25 {
-            let mut cand = vec![0.0; var_count];
             for d in 0..var_count {
                 cand[d] = (x[d] + alpha * step[d]).clamp(-12.0, 12.0);
             }
-            let cand_res = eval_system(&cand, false)?.res;
-            let cand_norm_sq: f64 = cand_res.iter().map(|v| v * v).sum();
-            if cand_norm_sq < (1.0 - 1e-4 * alpha) * norm_sq || cand_norm_sq <= abs_tol * abs_tol {
-                x = cand;
+            if eval_system(&cand, &mut res, None).is_ok() && norm(&res) < (1.0 - 1e-4 * alpha) * err
+            {
+                x.copy_from_slice(&cand);
                 accepted = true;
                 break;
             }
             alpha *= 0.5;
         }
-        if !accepted {
-            for d in 0..var_count {
-                x[d] = (x[d] + 0.05 * step[d]).clamp(-12.0, 12.0);
-            }
-        }
         iterations = iter + 1;
+        if !accepted {
+            break;
+        }
     }
-
-    let fin = eval_system(&x, false)?;
-    let (final_res, q1, p_fob1, p_l1, pm1, p_top1) =
-        (fin.res, fin.qd, fin.p_fob, fin.p_l, fin.pm, fin.p_top);
-    let max_res = final_res.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-    if max_res > 1e-5 * scale_ref {
+    eval_system(&x, &mut res, None)?;
+    let max_res = res.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if norm(&res) > 1e-10 {
         return Err(TrqrooError::ConvergenceFailure {
             solver: "armington_cet_newton",
             iterations,
-            residual: max_res,
+            residual: norm(&res),
         });
     }
-
-    // Recompute exact exporter CET price indices P^S_i
-    let mut ps1 = vec![1.0; n_exp];
-    for (i, ex) in sector.exporters.iter().enumerate() {
-        if exp_is_common[i] {
-            ps1[i] = x[flow_var_idx[exp_flows[i][0]]].exp();
-        } else {
-            let omega = ex.cet_elasticity;
-            let mut denom = 0.0;
-            for &k in &exp_flows[i] {
-                denom += gamma0[k] * ((1.0 + omega) * x[flow_var_idx[k]]).exp();
-            }
-            ps1[i] = denom.powf(1.0 / (1.0 + omega));
-        }
-    }
-
+    let (q1, p_fob1, p_l1, pm1, p_top1, ps1) = (qd, p_fob, p_l, pm, p_top, ps);
     // Build flow outcomes & fiscal/trade decomposition
     let mut flow_outcomes = Vec::with_capacity(n_flows);
     let mut imp_tc_val = vec![0.0; n_imp];
@@ -875,7 +878,7 @@ pub fn solve_hs6_sector(sector: &Hs6Sector) -> Result<Hs6Solution, TrqrooError> 
             pm1[j].powf(eps)
         };
 
-        // WITS-SMART trade creation & diversion: TC + TD == q1 - q0 identically
+        // Composite volume and sourcing decomposition: TC + TD == q1 - q0 identically
         let dq = q1[k] - q0[k];
         let tc_qty = q0[k] * (m_ratio - 1.0);
         let td_qty = dq - tc_qty;
@@ -1089,6 +1092,7 @@ pub fn solve_portfolio_parallel(
     let mut total_delta_tariff_revenue = 0.0;
     let mut total_delta_ad_cvd_revenue = 0.0;
     let mut total_delta_cbam_revenue = 0.0;
+    let mut total_delta_trq_rent = 0.0;
     let mut total_exporter_ps_change = 0.0;
     let mut total_domestic_ps_change = 0.0;
     let mut total_global_welfare_change = 0.0;
@@ -1110,6 +1114,7 @@ pub fn solve_portfolio_parallel(
             total_delta_tariff_revenue += iw.delta_tariff_revenue;
             total_delta_ad_cvd_revenue += iw.delta_ad_cvd_revenue;
             total_delta_cbam_revenue += iw.delta_cbam_revenue;
+            total_delta_trq_rent += iw.delta_trq_rent;
             total_domestic_ps_change += iw.domestic_producer_surplus_change;
         }
         for ew in &sec.exporter_welfare {
@@ -1128,9 +1133,84 @@ pub fn solve_portfolio_parallel(
         total_delta_tariff_revenue,
         total_delta_ad_cvd_revenue,
         total_delta_cbam_revenue,
+        total_delta_trq_rent,
         total_exporter_ps_change,
         total_domestic_ps_change,
         total_global_welfare_change,
         max_market_clearing_residual,
     })
+}
+
+/// Single-beneficiary SMART tariff cut at fixed world prices. Imports
+/// and effects use world-price values. Elasticities are positive magnitudes.
+#[derive(Clone, Copy, Debug)]
+pub struct SmartCut {
+    /// Baseline imports from the beneficiary.
+    pub imports: f64,
+    /// Baseline imports from all competing foreign suppliers.
+    pub competitors: f64,
+    /// Initial ad valorem rate as a fraction.
+    pub initial: f64,
+    /// Preferential rate as a fraction.
+    pub preferential: f64,
+    /// Absolute own-price elasticity.
+    pub demand: f64,
+    /// Absolute substitution elasticity.
+    pub substitution: f64,
+}
+
+/// Direct and offsetting sourcing effects of a preferential tariff cut.
+#[derive(Clone, Copy, Debug)]
+pub struct SmartEffects {
+    /// World Bank Explaining SMART, equation 7.
+    pub creation: f64,
+    /// Diversion capped by competitors' imports, equation 13.
+    pub diversion_capped: f64,
+    /// Smoothly constrained diversion, equation 14.
+    pub diversion_smooth: f64,
+}
+
+impl SmartCut {
+    /// Calculate both alternative diversion conventions without double counting.
+    pub fn solve(self) -> Result<SmartEffects, TrqrooError> {
+        let Self {
+            imports,
+            competitors,
+            initial,
+            preferential,
+            demand,
+            substitution,
+        } = self;
+        if [
+            imports,
+            competitors,
+            initial,
+            preferential,
+            demand,
+            substitution,
+        ]
+        .iter()
+        .any(|x| !x.is_finite() || *x < 0.0)
+            || preferential > initial
+            || imports + competitors == 0.0
+        {
+            return Err(TrqrooError::InvalidInput(
+                "expected nonnegative SMART values, positive market and a tariff cut".into(),
+            ));
+        }
+        let cut = (initial - preferential) / (1.0 + initial);
+        let pressure = imports * cut * substitution;
+        let total = imports + competitors;
+        let creation = imports * cut * demand;
+        if !creation.is_finite() || !(pressure + total).is_finite() {
+            return Err(TrqrooError::InvalidInput(
+                "SMART values exceed numeric range".into(),
+            ));
+        }
+        Ok(SmartEffects {
+            creation,
+            diversion_capped: competitors * (pressure / total).min(1.0),
+            diversion_smooth: competitors * (pressure / (total + pressure)),
+        })
+    }
 }

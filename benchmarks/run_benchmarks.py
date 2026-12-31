@@ -4,37 +4,25 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
 import json
 import math
-import resource
+import os
+import platform
 import shutil
 import statistics
 import subprocess
 import tempfile
 import time
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
+import scipy
 from generate_data import write_all_datasets
 from scipy import integrate, optimize, special
-
-
-def run_timed_cmd(cmd: list[str], repeats: int = 3) -> tuple[float, float, dict]:
-    times_ms = []
-    peak_rss_mib = 0.0
-    parsed = {}
-    for _ in range(repeats):
-        t0 = time.perf_counter()
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        times_ms.append(elapsed_ms)
-        parsed = json.loads(proc.stdout)
-        ru = resource.getrusage(resource.RUSAGE_CHILDREN)
-        rss_mib = ru.ru_maxrss / (1024.0 * 1024.0)
-        peak_rss_mib = max(peak_rss_mib, rss_mib)
-    return float(statistics.median(times_ms)), peak_rss_mib, parsed
-
 
 # ---------------------------------------------------------------------------
 # Independent Python / NumPy + SciPy Reference Solvers
@@ -88,7 +76,7 @@ def ref_solve_trq_batch(doc: dict) -> list[dict]:
                 def excess(lpw: float) -> float:
                     pw_v = math.exp(lpw)
                     pd_v = pw_v * (1.0 + t_val) + s_val
-                    return d_scale * (pd_v ** (-d_sig)) - s_scale * (pw_v ** s_eta)
+                    return d_scale * (pd_v ** (-d_sig)) - s_scale * (pw_v**s_eta)
 
                 lpw_sol = optimize.brentq(excess, -25.0, 25.0, xtol=1e-13)
                 pw_v = math.exp(lpw_sol)
@@ -161,8 +149,12 @@ def ref_solve_multi_trq(doc: dict) -> dict:
             m2 = state[5 * i + 3]
             mu = state[5 * i + 4]
             d_i = q0[i] * (pd / pd0[i]) ** (-sigma) * (pm ** (sigma + eps_agg))
-            p1 = pw * (1.0 + ex["in_quota_ad_valorem"]) + ex.get("in_quota_specific", 0.0)
-            p2 = pw * (1.0 + ex["over_quota_ad_valorem"]) + ex.get("over_quota_specific", 0.0)
+            p1 = pw * (1.0 + ex["in_quota_ad_valorem"]) + ex.get(
+                "in_quota_specific", 0.0
+            )
+            p2 = pw * (1.0 + ex["over_quota_ad_valorem"]) + ex.get(
+                "over_quota_specific", 0.0
+            )
             s_i = q0[i] * (pw / ex["base_world_price"]) ** ex["supply_elasticity"]
             f[5 * i] = (m1 + m2) - s_i
             f[5 * i + 1] = (m1 + m2) - d_i
@@ -189,6 +181,9 @@ def ref_solve_multi_trq(doc: dict) -> dict:
     for eps in (1e-3, 1e-6, 1e-9, 0.0):
         sol = optimize.root(residual, x, args=(eps,), method="hybr", tol=1e-12)
         x = sol.x
+    x = optimize.least_squares(
+        residual, x, args=(0.0,), xtol=1e-14, ftol=1e-14, gtol=1e-14
+    ).x
 
     return {
         "global_shadow_rent": max(0.0, float(x[5 * n])) if gq is not None else 0.0,
@@ -227,15 +222,46 @@ def ref_solve_fill_rate_mle(doc: dict) -> dict:
             ll += float(np.sum(np.log(np.maximum(special.ndtr(z2), 1e-300))))
         if np.any(r2_mask):
             p_fill = special.ndtr(mu[r2_mask] / sig)
-            p_ov = np.minimum(p_fill, special.ndtr((mu[r2_mask] + bt * gap[r2_mask]) / sig))
+            p_ov = np.minimum(
+                p_fill, special.ndtr((mu[r2_mask] + bt * gap[r2_mask]) / sig)
+            )
             ll += float(np.sum(np.log(np.maximum(p_fill - p_ov, 1e-300))))
         return -ll
 
     res = optimize.minimize(
-        neg_ll, np.array([0.0, -2.0, 1.0, math.log(0.4)]), method="Nelder-Mead",
+        neg_ll,
+        np.array([0.0, -2.0, 1.0, math.log(0.4)]),
+        method="Nelder-Mead",
         options={"xatol": 1e-10, "fatol": 1e-10, "maxiter": 3000},
     )
-    a, bt, bp, lsig = res.x
+
+    def score(b):
+        sig = math.exp(b[3])
+        x = np.column_stack([np.ones(len(fills)), x_t, proxy])
+        z = x.copy()
+        z[:, 1] += gap
+        hi = x @ b[:3] / sig
+        lo = z @ b[:3] / sig
+        u = np.log(fills) / sig - hi
+        p = special.ndtr(hi) - special.ndtr(lo)
+        a = np.zeros(len(fills))
+        d = np.zeros_like(a)
+        a[uncensored] = u[uncensored]
+        a[r2_mask] = np.exp(-0.5 * hi[r2_mask] ** 2) / np.sqrt(2 * np.pi) / p[r2_mask]
+        d[r2_mask] = -np.exp(-0.5 * lo[r2_mask] ** 2) / np.sqrt(2 * np.pi) / p[r2_mask]
+        d[r3_mask] = (
+            np.exp(-0.5 * lo[r3_mask] ** 2)
+            / np.sqrt(2 * np.pi)
+            / special.ndtr(lo[r3_mask])
+        )
+        return np.r_[
+            (a @ x + d @ z) / sig,
+            np.where(uncensored, u * u - 1, -a * hi - d * lo).sum(),
+        ]
+
+    root = optimize.root(score, res.x, tol=1e-12)
+    assert np.max(np.abs(score(root.x))) < 1e-10
+    a, bt, bp, lsig = root.x
     sig = float(np.clip(math.exp(lsig), 1e-4, 20.0))
     mu = a + bt * x_t + bp * proxy
     p_fill = special.ndtr(mu / sig)
@@ -294,7 +320,7 @@ def ref_solve_roo_batch(doc: dict) -> list[dict]:
         method = p["rvc_method"]
 
         base_pta = []
-        vnm, vom, vnm_f, ctc_fail, base_cost = 0.0, 0.0, 0.0, 0.0, 0.0
+        vnm, vom, vnm_f, ctc_fail = 0.0, 0.0, 0.0, 0.0
         for inp in p["inputs"]:
             orig = inp["origin_status"] == "originating" or (
                 inp["origin_status"] == "diagonal_partner"
@@ -307,7 +333,6 @@ def ref_solve_roo_batch(doc: dict) -> list[dict]:
             )
             base_pta.append(choose_pta)
             cost = inp["value_pta"] if choose_pta else inp["value_row"]
-            base_cost += cost
             if choose_pta:
                 vom += cost
             else:
@@ -317,84 +342,36 @@ def ref_solve_roo_batch(doc: dict) -> list[dict]:
                 if not _ref_ctc_ok(inp["hs_code"], out_hs, ctc_rule):
                     ctc_fail += cost
 
-        shares = [0.0] * len(p["inputs"])
-        if ctc_fail > dm_cap + 1e-12:
-            cands = []
-            for i, inp in enumerate(p["inputs"]):
-                if (
-                    not base_pta[i]
-                    and inp.get("switchable", True)
-                    and not _ref_ctc_ok(inp["hs_code"], out_hs, ctc_rule)
-                    and inp["value_row"] > 0
-                ):
-                    pta_c = _ref_effective_pta(inp)
-                    cands.append((i, max(0.0, pta_c - inp["value_row"]) / inp["value_row"]))
-            cands.sort(key=lambda x: x[1])
-            for i, _ in cands:
-                ex = ctc_fail - dm_cap
-                if ex <= 1e-12:
-                    break
-                inp = p["inputs"][i]
-                pta_c = _ref_effective_pta(inp)
-                frac = min(1.0, ex / inp["value_row"])
-                shares[i] = frac
-                ctc_fail -= frac * inp["value_row"]
-                vnm -= frac * inp["value_row"]
-                vom += frac * pta_c
-                if inp.get("focused_material", False):
-                    vnm_f -= frac * inp["value_row"]
-
-        rvc_now = _ref_get_rvc(method, av, nc, vnm, vom, vnm_f)
-        if rvc_now + 1e-12 < p["rvc_threshold"]:
-            cands = []
-            for i, inp in enumerate(p["inputs"]):
-                rem = 1.0 - shares[i]
-                if not base_pta[i] and inp.get("switchable", True) and rem > 1e-12:
-                    pta_c = _ref_effective_pta(inp)
-                    extra = max(0.0, pta_c - inp["value_row"])
-                    if method == "build_down":
-                        gain = inp["value_row"] / av
-                    elif method == "net_cost":
-                        gain = inp["value_row"] / nc
-                    elif method == "build_up":
-                        gain = pta_c / av
-                    else:
-                        gain = (
-                            (inp["value_row"] / av)
-                            if inp.get("focused_material", False)
-                            else 0.0
-                        )
-                    if gain > 1e-15:
-                        cands.append((i, extra / gain, gain))
-            cands.sort(key=lambda x: x[1])
-            for i, _, gain_full in cands:
-                deficit = p["rvc_threshold"] - rvc_now
-                if deficit <= 1e-12:
-                    break
-                rem = 1.0 - shares[i]
-                take = min(rem, deficit / gain_full)
-                inp = p["inputs"][i]
-                pta_c = _ref_effective_pta(inp)
-                shares[i] += take
-                vnm -= take * inp["value_row"]
-                vom += take * pta_c
-                if inp.get("focused_material", False):
-                    vnm_f -= take * inp["value_row"]
-                rvc_now = _ref_get_rvc(method, av, nc, vnm, vom, vnm_f)
-
-        feasible = (ctc_fail <= dm_cap + 1e-12) and (
-            rvc_now + 1e-12 >= p["rvc_threshold"]
+        # Solve a bounded two-constraint LP independently of Rust's sorting.
+        opportunity = []
+        for chosen, inp in zip(base_pta, p["inputs"], strict=True):
+            if chosen or not inp.get("switchable", True):
+                continue
+            row = inp["value_row"]
+            partner = _ref_effective_pta(inp)
+            fail = not _ref_ctc_ok(inp["hs_code"], out_hs, ctc_rule)
+            gain = {
+                "build_down": row / av,
+                "net_cost": row / nc,
+                "build_up": partner / av,
+                "focused_value": row / av
+                if inp.get("focused_material", False)
+                else 0.0,
+            }[method]
+            opportunity.append([partner - row, -row * fail, -gain])
+        costs, ctc, rvc = np.array(opportunity).T
+        constraints = [
+            dm_cap - ctc_fail,
+            _ref_get_rvc(method, av, nc, vnm, vom, vnm_f) - p["rvc_threshold"],
+        ]
+        result = optimize.linprog(
+            costs, A_ub=[ctc, rvc], b_ub=constraints, bounds=(0, 1), method="highs"
         )
-        comp_cost = sum(
-            inp["value_pta"]
-            if base_pta[i]
-            else (1.0 - shares[i]) * inp["value_row"]
-            + shares[i] * _ref_effective_pta(inp)
-            for i, inp in enumerate(p["inputs"])
-        )
-        wedge = max(0.0, (comp_cost - base_cost) / av)
-        margin = (1.0 + mfn) - (1.0 + pta) * (1.0 + wedge) if feasible else -1.0
-        if not feasible or margin <= 0.0:
+        if not result.success:
+            raise ValueError(result.message)
+        wedge = result.fun / av
+        margin = (1.0 + mfn) - (1.0 + pta) * (1.0 + wedge)
+        if margin <= 0.0:
             pur_v = 0.0
         else:
             v_star = p["fixed_cert_cost"] / margin
@@ -453,7 +430,9 @@ def ref_solve_armington_sector(sec: dict, use_quad: bool = False) -> dict:
     alpha0 = (pl0 * q0) / imp_e0[imp_idx]
     gamma0 = (np.array([f["base_fob_price"] for f in flows]) * q0) / exp_r0[exp_idx]
 
-    dom_importers = [j for j, im in enumerate(importers) if im["domestic_supply_value"] > 0.0]
+    dom_importers = [
+        j for j, im in enumerate(importers) if im["domestic_supply_value"] > 0.0
+    ]
     n_dom = len(dom_importers)
 
     def residuals(state: np.ndarray) -> np.ndarray:
@@ -465,8 +444,11 @@ def ref_solve_armington_sector(sec: dict, use_quad: bool = False) -> dict:
             pcif = pfob[k] * (1.0 + f["cif_margin"])
             cbs = f["cbam_shock"]
             cbam1 = max(
-                0.0, cbs["embedded_emissions_per_unit"] - cbs["free_allocation_benchmark"]
-            ) * max(0.0, cbs["importer_carbon_price"] - cbs["exporter_carbon_price_paid"])
+                0.0,
+                cbs["embedded_emissions_per_unit"] - cbs["free_allocation_benchmark"],
+            ) * max(
+                0.0, cbs["importer_carbon_price"] - cbs["exporter_carbon_price_paid"]
+            )
             pl[k] = (
                 pcif * (1.0 + f["shock_ad_valorem"] + f["shock_ad_cvd_ad_valorem"])
                 + f["shock_specific"]
@@ -503,7 +485,11 @@ def ref_solve_armington_sector(sec: dict, use_quad: bool = False) -> dict:
             im = importers[j]
             sig = im["armington_sigma"]
             eps = im["composite_demand_elasticity"]
-            sig_t = im["domestic_armington_sigma"] if im["domestic_supply_value"] > 0 else sig
+            sig_t = (
+                im["domestic_armington_sigma"]
+                if im["domestic_supply_value"] > 0
+                else sig
+            )
             qd[k] = (
                 q0[k]
                 * (pl[k] / pl0[k]) ** (-sig)
@@ -532,12 +518,14 @@ def ref_solve_armington_sector(sec: dict, use_quad: bool = False) -> dict:
                 * (pdom[j] ** (-sig_t))
                 * (ptop[j] ** (sig_t + eps))
             )
-            d_sup = im["domestic_supply_value"] * (pdom[j] ** im["domestic_supply_elasticity"])
+            d_sup = im["domestic_supply_value"] * (
+                pdom[j] ** im["domestic_supply_elasticity"]
+            )
             res_d[idx_d] = d_dem - d_sup
         return np.concatenate([res_f, res_d])
 
     x0 = np.zeros(n_flows + n_dom)
-    sol = optimize.root(residuals, x0, method="hybr", tol=1e-12)
+    sol = optimize.root(residuals, x0, method="hybr", tol=1e-14)
     xf = sol.x[:n_flows]
     xd = sol.x[n_flows:]
     pfob = np.array([f["base_fob_price"] for f in flows]) * np.exp(xf)
@@ -583,10 +571,12 @@ def ref_solve_armington_sector(sec: dict, use_quad: bool = False) -> dict:
         p1 = ptop[j]
         if use_quad and abs(p1 - 1.0) > 1e-14:
             # Independent numerical quadrature of Marshallian demand y0 * p^eps from p1 to 1.0
-            val, _ = integrate.quad(lambda p, y=y0, ep=e_p: y * (p ** ep), p1, 1.0, epsabs=1e-12, epsrel=1e-12)
+            val, _ = integrate.quad(
+                lambda p, y=y0, ep=e_p: y * (p**ep), p1, 1.0, epsabs=1e-12, epsrel=1e-12
+            )
             ev_tot += val
         else:
-            ev_tot += y0 * (1.0 - p1 ** (1.0 + e_p)) / (1.0 + e_p)
+            ev_tot += -y0 * math.expm1((1 + e_p) * math.log(p1)) / (1.0 + e_p)
     return {"ev": ev_tot, "residual": float(np.max(np.abs(residuals(sol.x))))}
 
 
@@ -601,7 +591,9 @@ def ref_solve_armington_batch(doc: dict) -> dict:
     return {"total_equivalent_variation": tot_ev, "max_residual": max_res}
 
 
-def _demean_numpy(cols: np.ndarray, fe_groups: list[list[int]]) -> tuple[np.ndarray, int]:
+def _demean_numpy(
+    cols: np.ndarray, fe_groups: list[list[int]]
+) -> tuple[np.ndarray, int]:
     arr = cols.copy()
     remapped = []
     counts = []
@@ -650,7 +642,9 @@ def _demean_numpy(cols: np.ndarray, fe_groups: list[list[int]]) -> tuple[np.ndar
     return arr, df_fe
 
 
-def _cluster_meat_numpy(x: np.ndarray, resid: np.ndarray, cl_ids: list[int]) -> tuple[np.ndarray, int]:
+def _cluster_meat_numpy(
+    x: np.ndarray, resid: np.ndarray, cl_ids: list[int]
+) -> tuple[np.ndarray, int]:
     _, inv = np.unique(np.asarray(cl_ids, dtype=int), return_inverse=True)
     g_cnt = int(inv.max()) + 1
     k = x.shape[1]
@@ -751,240 +745,574 @@ def ref_solve_passthrough_full(doc: dict) -> dict:
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Run trqroo-rs benchmarks and SciPy parity checks.")
-    parser.add_argument(
-        "--check",
-        action="store_true",
-        help="Validate live benchmark/parity execution without overwriting committed benchmarks/results.json.",
+def check_inference(binary, tmp, panel):
+    # Reuse a slice of the existing econometric parity fixture. Compare
+    # Rust's 2x2 CRV corrections with full observation-space projections.
+    keys = [
+        "d_ln_cif_price",
+        "d_ln_landed_price",
+        "d_ln_quantity",
+        "d_ln_value",
+        "d_ln_tariff",
+        "d_ln_fx",
+        "cluster_1",
+    ]
+    rows = np.column_stack([panel[k][:300] for k in keys])
+    path = tmp / "border.csv"
+    with path.open("w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(keys)
+        writer.writerows(rows)
+    x = rows[:, 4:6]
+    y = rows[:, 0]
+    ids = rows[:, 6]
+    n = len(x)
+    beta = np.linalg.lstsq(x, y, rcond=None)[0]
+    e = y - x @ beta
+    bread = np.linalg.inv(x.T @ x)
+    scores = x * e[:, None]
+    h = np.diag(x @ bread @ x.T)
+    meat = scores.T @ scores
+    matrices = {"hc0": meat, "hc1": meat * n / (n - 2)}
+    for power in (1, 2):
+        matrices[f"hc{power + 1}"] = scores.T @ (scores / (1 - h[:, None]) ** power)
+    matrices["hac:3"] = meat.copy()
+    for lag in range(1, 4):
+        term = scores[lag:].T @ scores[:-lag]
+        matrices["hac:3"] += (term + term.T) * (1 - lag / 4)
+    group_scores = []
+    clusters = np.unique(ids)
+    g = len(clusters)
+    for label in clusters:
+        mask = ids == label
+        a = x[mask]
+        u = e[mask]
+        vals, vecs = np.linalg.eigh(np.eye(len(a)) - a @ bread @ a.T)
+        group_scores.append(
+            [
+                a.T @ u,
+                a.T @ vecs @ ((vecs.T @ u) / np.sqrt(vals)),
+                a.T @ np.linalg.solve(np.eye(len(a)) - a @ bread @ a.T, u),
+            ]
+        )
+    groups = np.asarray(group_scores)
+    for j, scale in enumerate([g / (g - 1) * (n - 1) / (n - 2), 1, (g - 1) / g]):
+        matrices[f"crv{j + 1}"] = groups[:, j].T @ groups[:, j] * scale
+    seed = 1
+    signs = []
+    for _ in range(199 * g):
+        seed = (6364136223846793005 * seed + 1442695040888963407) % (2**64)
+        signs.append(1 if seed >= 2**63 else -1)
+    matrices["wild:199"] = np.cov((np.reshape(signs, (199, g)) @ groups[:, 0]).T)
+    errors = {}
+    for method, m in matrices.items():
+        r = json.loads(command(binary, "passthrough", "--input", path, "--se", method))[
+            "cif_price_reg"
+        ]
+        expected = bread @ m @ bread
+        diff = np.max(np.abs(np.array(r["vcov"]).reshape(2, 2) - expected))
+        errors[method] = float(
+            max(diff, np.max(np.abs(r["std_errors"] - np.sqrt(np.diag(expected)))))
+        )
+    return errors
+
+
+def check_smart(binary, tmp):
+    with BOOK.open() as f:
+        imports = [r for r in csv.DictReader(f) if r["origin"] != r["destination"]]
+    cases = []
+    for row in imports:
+        others = sum(
+            float(r["flow_usd_tn"])
+            for r in imports
+            if r["destination"] == row["destination"]
+            and r["sector"] == row["sector"]
+            and r["origin"] != row["origin"]
+        )
+        cases.append(
+            {
+                "imports": float(row["flow_usd_tn"]),
+                "competitors": others,
+                "initial": 0.2,
+                "preferential": 0.0,
+                "demand": 1.0,
+                "substitution": 2.0,
+            }
+        )
+    path = tmp / "smart.json"
+    path.write_text(json.dumps({"cases": cases}))
+    effects = json.loads(command(binary, "smart", "--input", path))
+    errors = []
+    for case, effect in zip(cases, effects, strict=True):
+        a, b = case["imports"], case["competitors"]
+        # 20 percentage points off a tariff factor of 1.2 gives a
+        # one-sixth price reduction. The substitution magnitude is two.
+        errors.extend(
+            [
+                abs(effect["creation"] - a / 6),
+                abs(effect["diversion_capped"] - min(b, a * b / (3 * (a + b)))),
+                abs(effect["diversion_smooth"] - a * b / (4 * a + 3 * b)),
+            ]
+        )
+    return max(errors)
+
+
+def check_solvers(binary, tmp_dir):
+    paths = write_all_datasets(tmp_dir, seed=20261231)
+
+    def solve(sub, path):
+        return json.loads(subprocess.check_output([binary, sub, "--input", path]))
+
+    trq_rust = solve("trq", paths["trq"])
+    mtrq_rust = solve("multi-trq", paths["multi_trq"])
+    fr_rust = solve("fill-rate", paths["fill_rate"])
+    roo_rust = solve("roo", paths["roo"])
+    arm_rust = solve("armington", paths["armington"])
+    pt_iv_rust = solve("passthrough", paths["passthrough"])
+    pt_ols_doc = json.loads(paths["passthrough"].read_text())
+    del pt_ols_doc["panel"]["d_ln_tariff_iv"]
+    pt_ols_path = tmp_dir / "ols.json"
+    pt_ols_path.write_text(json.dumps(pt_ols_doc))
+    pt_ols_rust = solve("passthrough", pt_ols_path)
+    trq_ref = ref_solve_trq_batch(json.loads(paths["trq"].read_text()))
+    mtrq_ref = ref_solve_multi_trq(json.loads(paths["multi_trq"].read_text()))
+    fr_ref = ref_solve_fill_rate_mle(json.loads(paths["fill_rate"].read_text()))
+    roo_ref = ref_solve_roo_batch(json.loads(paths["roo"].read_text()))
+    arm_ref = ref_solve_armington_batch(json.loads(paths["armington"].read_text()))
+    pt_ref = ref_solve_passthrough_full(json.loads(paths["passthrough"].read_text()))
+    # These generated regression fixtures are never timed.
+    trq_diffs = []
+    trq_max_kkt = 0.0
+    for r_item, p_item in zip(trq_rust["results"], trq_ref, strict=True):
+        trq_max_kkt = max(trq_max_kkt, float(r_item["kkt_residual"]))
+        for k in (
+            "in_quota_volume",
+            "over_quota_volume",
+            "shadow_quota_rent",
+            "world_price",
+            "domestic_price",
+        ):
+            trq_diffs.append(abs(float(r_item[k]) - float(p_item[k])))
+
+    mtrq_diffs = [
+        abs(float(mtrq_rust["global_shadow_rent"]) - mtrq_ref["global_shadow_rent"])
+    ]
+    for idx, ex_r in enumerate(mtrq_rust["exporters"]):
+        mtrq_diffs.append(
+            abs(float(ex_r["in_quota_volume"]) - mtrq_ref["in_quota_volumes"][idx])
+        )
+        mtrq_diffs.append(
+            abs(float(ex_r["over_quota_volume"]) - mtrq_ref["over_quota_volumes"][idx])
+        )
+        mtrq_diffs.append(
+            abs(float(ex_r["world_price"]) - mtrq_ref["world_prices"][idx])
+        )
+
+    fr_diffs = [
+        abs(float(fr_rust["intercept"]) - fr_ref["intercept"]),
+        abs(
+            float(fr_rust["tariff_semi_elasticity"]) - fr_ref["tariff_semi_elasticity"]
+        ),
+        abs(float(fr_rust["proxy_elasticity"]) - fr_ref["proxy_elasticity"]),
+        abs(float(fr_rust["shock_std"]) - fr_ref["shock_std"]),
+    ] + [
+        abs(float(a) - b)
+        for a, b in zip(
+            fr_rust["predicted_fill_rates"], fr_ref["predicted_fill_rates"], strict=True
+        )
+    ]
+
+    roo_diffs = []
+    for r_item, p_item in zip(roo_rust["results"], roo_ref, strict=True):
+        for k in ("sourcing_distortion_wedge", "pur_value_share", "effective_tariff"):
+            roo_diffs.append(abs(float(r_item[k]) - float(p_item[k])))
+
+    arm_ev_diff = abs(
+        float(arm_rust["total_equivalent_variation"])
+        - float(arm_ref["total_equivalent_variation"])
     )
-    parser.add_argument(
-        "--out",
-        type=Path,
-        default=None,
-        help="Optional explicit output path for results JSON (ignored when --check is set).",
+    arm_ev_rel = arm_ev_diff / max(
+        1.0, abs(float(arm_ref["total_equivalent_variation"]))
     )
-    args = parser.parse_args()
 
-    repo_root = Path(__file__).resolve().parent.parent
-    binary = repo_root / "target" / "release" / "trqroo"
-    if not binary.exists():
-        subprocess.run(
-            ["cargo", "build", "--release", "--workspace"],
-            cwd=repo_root,
-            check=True,
+    dom_r = pt_iv_rust["domestic_price_result"]
+    pt_diffs = [
+        abs(float(pt_ols_rust["beta_cif_tariff"]) - pt_ref["ols_beta_cif_tariff"]),
+        abs(float(pt_ols_rust["beta_cif_fx"]) - pt_ref["ols_beta_cif_fx"]),
+        abs(
+            float(pt_ols_rust["beta_landed_tariff"]) - pt_ref["ols_beta_landed_tariff"]
+        ),
+        abs(
+            float(pt_ols_rust["eta_quantity_tariff"])
+            - pt_ref["ols_eta_quantity_tariff"]
+        ),
+        abs(float(pt_ols_rust["eta_value_tariff"]) - pt_ref["ols_eta_value_tariff"]),
+        abs(float(pt_iv_rust["beta_cif_tariff"]) - pt_ref["iv_beta_cif_tariff"]),
+        abs(float(pt_iv_rust["beta_cif_fx"]) - pt_ref["iv_beta_cif_fx"]),
+        abs(float(pt_iv_rust["beta_landed_tariff"]) - pt_ref["iv_beta_landed_tariff"]),
+        abs(
+            float(pt_iv_rust["eta_quantity_tariff"]) - pt_ref["iv_eta_quantity_tariff"]
+        ),
+        abs(float(pt_iv_rust["eta_value_tariff"]) - pt_ref["iv_eta_value_tariff"]),
+        abs(
+            float(pt_iv_rust["cif_price_reg"]["std_errors"][0])
+            - pt_ref["iv_cif_cgm_se"][0]
+        ),
+        abs(
+            float(pt_iv_rust["cif_price_reg"]["std_errors"][1])
+            - pt_ref["iv_cif_cgm_se"][1]
+        ),
+        abs(float(dom_r["psi_own_tariff"]) - pt_ref["psi_own_tariff"]),
+        abs(float(dom_r["psi_input_tariff"]) - pt_ref["psi_input_tariff"]),
+        abs(float(dom_r["psi_fx"]) - pt_ref["psi_fx"]),
+    ]
+
+    return {
+        **check_inference(binary, tmp_dir, pt_ols_doc["panel"]),
+        "smart": check_smart(binary, tmp_dir),
+        "trq": max(trq_diffs),
+        "trq_kkt": trq_max_kkt,
+        "multi_trq": max(mtrq_diffs),
+        "multi_kkt": mtrq_rust["max_kkt_residual"],
+        "fill_mle": max(fr_diffs),
+        "roo": max(roo_diffs),
+        "armington_max_residual": arm_rust["max_market_clearing_residual"],
+        "armington_ev_abs": arm_ev_diff,
+        "armington_ev_rel": arm_ev_rel,
+        "passthrough": max(pt_diffs),
+        "landed_identity": pt_iv_rust["identity_gap_landed_vs_cif"],
+    }
+
+
+ROOT = Path(__file__).resolve().parents[1]
+RECEIPT = ROOT / "benchmarks/results.json"
+BOOK = ROOT / "data/oecd_icio_2020_sam_bilateral.csv"
+FACTORS = ROOT / "data/oecd_icio_2020_sam_factors_fd.csv"
+THREADS = 8
+LIMIT = 1e-10
+
+
+def inputs():
+    with BOOK.open() as f:
+        rows = list(csv.DictReader(f))
+    with FACTORS.open() as f:
+        output = list(csv.DictReader(f))
+    assert (
+        len(rows)
+        == len({(r["origin"], r["destination"], r["sector"]) for r in rows})
+        == 216
+    )
+    assert len(output) == len({(r["region"], r["sector"]) for r in output}) == 36
+    for item in output:
+        total = sum(
+            Decimal(r["flow_usd_tn"])
+            for r in rows
+            if (r["origin"], r["sector"]) == (item["region"], item["sector"])
         )
-
-    tmp_dir = Path(tempfile.mkdtemp(prefix="trqroo_bench_"))
-    try:
-        paths = write_all_datasets(tmp_dir, seed=20261231)
-
-        # 1. Measure Rust CLI on all workloads
-        trq_ms, trq_rss, trq_rust = run_timed_cmd(
-            [str(binary), "trq", "--input", str(paths["trq"])], repeats=3
+        assert abs(total - Decimal(item["gross_output_usd_tn"])) <= Decimal("2e-15")
+    totals = {}
+    for r in rows:
+        key = r["destination"], r["sector"]
+        assert Decimal(r["tariff_power_t0"]) == 1
+        totals[key] = totals.get(key, 0.0) + float(r["flow_usd_tn"]) * float(
+            r["tariff_power_t0"]
         )
-        _, _, mtrq_rust = run_timed_cmd(
-            [str(binary), "multi-trq", "--input", str(paths["multi_trq"])], repeats=1
-        )
-        _, _, fr_rust = run_timed_cmd(
-            [str(binary), "fill-rate", "--input", str(paths["fill_rate"])], repeats=1
-        )
-        roo_ms, roo_rss, roo_rust = run_timed_cmd(
-            [str(binary), "roo", "--input", str(paths["roo"])], repeats=3
-        )
-        arm_ms, arm_rss, arm_rust = run_timed_cmd(
-            [str(binary), "armington", "--input", str(paths["armington"])], repeats=3
-        )
-
-        # Run passthrough BOTH with 2SLS IV + domestic panel AND OLS-only
-        pt_iv_ms, pt_rss, pt_iv_rust = run_timed_cmd(
-            [str(binary), "passthrough", "--input", str(paths["passthrough"])], repeats=3
-        )
-        pt_ols_doc = json.loads(paths["passthrough"].read_text())
-        del pt_ols_doc["panel"]["d_ln_tariff_iv"]
-        pt_ols_path = tmp_dir / "pt_ols.json"
-        pt_ols_path.write_text(json.dumps(pt_ols_doc))
-        pt_ols_ms, _, pt_ols_rust = run_timed_cmd(
-            [str(binary), "passthrough", "--input", str(pt_ols_path)], repeats=3
-        )
-
-        # 2. Run independent Python/NumPy+SciPy Reference Solvers
-        trq_doc = json.loads(paths["trq"].read_text())
-        t0 = time.perf_counter()
-        trq_ref = ref_solve_trq_batch(trq_doc)
-        py_trq_ms = (time.perf_counter() - t0) * 1000.0
-
-        mtrq_ref = ref_solve_multi_trq(json.loads(paths["multi_trq"].read_text()))
-        fr_ref = ref_solve_fill_rate_mle(json.loads(paths["fill_rate"].read_text()))
-
-        roo_doc = json.loads(paths["roo"].read_text())
-        t0 = time.perf_counter()
-        roo_ref = ref_solve_roo_batch(roo_doc)
-        py_roo_ms = (time.perf_counter() - t0) * 1000.0
-
-        arm_doc = json.loads(paths["armington"].read_text())
-        t0 = time.perf_counter()
-        arm_ref = ref_solve_armington_batch(arm_doc)
-        py_arm_ms = (time.perf_counter() - t0) * 1000.0
-
-        pt_full_doc = json.loads(paths["passthrough"].read_text())
-        t0 = time.perf_counter()
-        pt_ref = ref_solve_passthrough_full(pt_full_doc)
-        py_pt_ms = (time.perf_counter() - t0) * 1000.0
-
-        py_rss_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024.0 * 1024.0)
-
-        # 3. Parity across ALL modules & estimators
-        trq_diffs = []
-        trq_max_kkt = 0.0
-        for r_item, p_item in zip(trq_rust["results"], trq_ref, strict=True):
-            trq_max_kkt = max(trq_max_kkt, float(r_item["kkt_residual"]))
-            for k in (
-                "in_quota_volume",
-                "over_quota_volume",
-                "shadow_quota_rent",
-                "world_price",
-                "domestic_price",
-            ):
-                trq_diffs.append(abs(float(r_item[k]) - float(p_item[k])))
-
-        mtrq_diffs = [
-            abs(float(mtrq_rust["global_shadow_rent"]) - mtrq_ref["global_shadow_rent"])
+    cross = [r for r in rows if r["origin"] != r["destination"]]
+    flows = np.array(
+        [
+            (
+                float(r["flow_usd_tn"]),
+                totals[r["destination"], r["sector"]],
+                float(r["tariff_power_t0"]),
+            )
+            for r in cross
         ]
-        for idx, ex_r in enumerate(mtrq_rust["exporters"]):
-            mtrq_diffs.append(abs(float(ex_r["in_quota_volume"]) - mtrq_ref["in_quota_volumes"][idx]))
-            mtrq_diffs.append(abs(float(ex_r["over_quota_volume"]) - mtrq_ref["over_quota_volumes"][idx]))
-            mtrq_diffs.append(abs(float(ex_r["world_price"]) - mtrq_ref["world_prices"][idx]))
+    )
+    grid = np.array([(q / 50, d / 100) for q in range(16, 56) for d in range(1, 41)])
+    data = np.column_stack(
+        (np.repeat(flows, len(grid), axis=0), np.tile(grid, (len(flows), 1)))
+    ).astype("<f8")
+    assert np.isfinite(data).all() and (data > 0).all()
 
-        fr_diffs = [
-            abs(float(fr_rust["intercept"]) - fr_ref["intercept"]),
-            abs(float(fr_rust["tariff_semi_elasticity"]) - fr_ref["tariff_semi_elasticity"]),
-            abs(float(fr_rust["proxy_elasticity"]) - fr_ref["proxy_elasticity"]),
-            abs(float(fr_rust["shock_std"]) - fr_ref["shock_std"]),
-        ] + [
-            abs(float(a) - b)
-            for a, b in zip(fr_rust["predicted_fill_rates"], fr_ref["predicted_fill_rates"], strict=True)
-        ]
+    def amount(items):
+        return str(sum(Decimal(r["flow_usd_tn"]) for r in items))
 
-        roo_diffs = []
-        for r_item, p_item in zip(roo_rust["results"], roo_ref, strict=True):
-            for k in ("sourcing_distortion_wedge", "pur_value_share", "effective_tariff"):
-                roo_diffs.append(abs(float(r_item[k]) - float(p_item[k])))
+    facts = {
+        "source_rows": len(rows),
+        "cross_region_rows": len(cross),
+        "markets": len(totals),
+        "total_usd_tn": amount(rows),
+        "cross_region_usd_tn": amount(cross),
+        "within_region_usd_tn": amount([r for r in rows if r not in cross]),
+        "by_sector_usd_tn": {
+            s: amount([r for r in cross if r["sector"] == s])
+            for s in sorted({r["sector"] for r in rows})
+        },
+        "sha256": {
+            p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (BOOK, FACTORS)
+        },
+        "workload_sha256": hashlib.sha256(data.tobytes()).hexdigest(),
+        "quota_share": "16/50 through 55/50, step 1/50",
+        "over_duty_increment": "1/100 through 40/100, step 1/100",
+        "scenarios_per_flow": len(grid),
+        "scenario_rows": len(data),
+    }
+    return data, facts
 
-        arm_ev_diff = abs(
-            float(arm_rust["total_equivalent_variation"])
-            - float(arm_ref["total_equivalent_variation"])
-        )
-        arm_ev_rel = arm_ev_diff / max(1.0, abs(float(arm_ref["total_equivalent_variation"])))
 
-        dom_r = pt_iv_rust["domestic_price_result"]
-        pt_diffs = [
-            abs(float(pt_ols_rust["beta_cif_tariff"]) - pt_ref["ols_beta_cif_tariff"]),
-            abs(float(pt_ols_rust["beta_cif_fx"]) - pt_ref["ols_beta_cif_fx"]),
-            abs(float(pt_ols_rust["beta_landed_tariff"]) - pt_ref["ols_beta_landed_tariff"]),
-            abs(float(pt_ols_rust["eta_quantity_tariff"]) - pt_ref["ols_eta_quantity_tariff"]),
-            abs(float(pt_ols_rust["eta_value_tariff"]) - pt_ref["ols_eta_value_tariff"]),
-            abs(float(pt_iv_rust["beta_cif_tariff"]) - pt_ref["iv_beta_cif_tariff"]),
-            abs(float(pt_iv_rust["beta_cif_fx"]) - pt_ref["iv_beta_cif_fx"]),
-            abs(float(pt_iv_rust["beta_landed_tariff"]) - pt_ref["iv_beta_landed_tariff"]),
-            abs(float(pt_iv_rust["eta_quantity_tariff"]) - pt_ref["iv_eta_quantity_tariff"]),
-            abs(float(pt_iv_rust["eta_value_tariff"]) - pt_ref["iv_eta_value_tariff"]),
-            abs(float(pt_iv_rust["cif_price_reg"]["std_errors"][0]) - pt_ref["iv_cif_cgm_se"][0]),
-            abs(float(pt_iv_rust["cif_price_reg"]["std_errors"][1]) - pt_ref["iv_cif_cgm_se"][1]),
-            abs(float(dom_r["psi_own_tariff"]) - pt_ref["psi_own_tariff"]),
-            abs(float(dom_r["psi_input_tariff"]) - pt_ref["psi_input_tariff"]),
-            abs(float(dom_r["psi_fx"]) - pt_ref["psi_fx"]),
-        ]
+def numpy_kernel(v, s, t, c, u, out):
+    inv = 1 / c
+    root = 2 * inv / (s + np.sqrt(s * s + 4 * (1 - s) * inv))
+    r = np.minimum(u, np.maximum(1.0, root))
+    discount = s * ((r - 1) / r)
+    index = 1 / (1 - discount)
+    q = v * index / (r * r)
+    inside = np.minimum(q, v * c)
+    out[:, 0] = r
+    out[:, 1] = q
+    out[:, 2] = v * t * (1 - s) / s * (discount * index)
+    out[:, 3] = inside * t * (r - 1)
+    out[:, 4] = (t - 1) * (q - v) + t * (u - 1) * (q - inside)
+    out[:, 5] = v * t / s * np.log1p(-discount)
 
-        max_abs_diff = max(
-            max(trq_diffs),
-            max(mtrq_diffs),
-            max(roo_diffs),
-            arm_ev_diff,
-            max(pt_diffs),
-            float(arm_rust["max_market_clearing_residual"]),
-            trq_max_kkt,
-        )
-        max_rel_diff = max(arm_ev_rel, max(pt_diffs), max(roo_diffs), max(mtrq_diffs))
 
-        total_rust_ms = trq_ms + roo_ms + arm_ms + pt_iv_ms
-        total_py_ms = py_trq_ms + py_roo_ms + py_arm_ms + py_pt_ms
-        scale_speedup = py_arm_ms / arm_ms
-        suite_speedup = total_py_ms / total_rust_ms
+def reference(data):
+    v, e, t, c, d = data.T.copy()
+    s = v * t / e
+    u = 1 + d / t
+    out = np.empty((len(v), 6))
+    numpy_kernel(v, s, t, c, u, out)
+    samples = []
+    for _ in range(9):
+        start = time.perf_counter_ns()
+        numpy_kernel(v, s, t, c, u, out)
+        samples.append(time.perf_counter_ns() - start)
+    # Independent regime selection by demand at the tariff endpoints.
+    r, q, other, rent, rev, cs = out.T
+    q_upper = v / (u * (s + (1 - s) * u))
+    expected = np.maximum(q_upper, np.minimum(v, c * v))
+    np.testing.assert_allclose(q, expected, rtol=0, atol=LIMIT)
+    np.testing.assert_allclose(q * t * r + other, v * t, rtol=0, atol=LIMIT)
+    np.testing.assert_allclose(cs, e * np.log(1 - s + s / r), rtol=0, atol=LIMIT)
+    np.testing.assert_allclose(
+        rent + rev, q * (r * t - 1) - v * (t - 1), rtol=0, atol=LIMIT
+    )
+    counts = {"under": int(np.sum(c > 1)), "over": int(np.sum(q_upper > c * v))}
+    counts["binding"] = len(v) - sum(counts.values())
+    assert min(counts.values()) > 0
+    return out, samples, counts
 
-        results = {
-            "repo": "trqroo-rs",
-            "crate": "trqroo",
-            "domain": "macro-trade",
-            "measured_at_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "primary_host": "m5",
-            "engines": {
-                "rust_m5": {
-                    "median_ms": round(arm_ms, 3),
-                    "scale_ms_median": round(arm_ms, 3),
-                    "peak_rss_mib": round(max(arm_rss, trq_rss, roo_rss, pt_rss), 2),
-                },
-                "python_m5": {
-                    "median_ms": round(py_arm_ms, 3),
-                    "scale_ms_median": round(py_arm_ms, 3),
-                    "peak_rss_mib": round(py_rss_mib, 2),
-                },
-            },
-            "speedups": {
-                "rust_vs_python": round(scale_speedup, 2),
-                "rust_vs_python_full_suite": round(suite_speedup, 2),
-            },
-            "parity": {
-                "max_abs_diff": float(f"{max_abs_diff:.3e}"),
-                "max_rel_diff": float(f"{max_rel_diff:.3e}"),
-                "trq_kkt_residual_max": float(f"{trq_max_kkt:.3e}"),
-                "trq_vs_scipy_max_abs_diff": float(f"{max(trq_diffs):.3e}"),
-                "multi_trq_kkt_residual_max": float(f"{float(mtrq_rust['max_kkt_residual']):.3e}"),
-                "multi_trq_vs_scipy_max_abs_diff": float(f"{max(mtrq_diffs):.3e}"),
-                "fill_rate_mle_vs_scipy_max_abs_diff": float(f"{max(fr_diffs):.3e}"),
-                "roo_vs_scipy_max_abs_diff": float(f"{max(roo_diffs):.3e}"),
-                "armington_market_clearing_residual_max": float(
-                    f"{float(arm_rust['max_market_clearing_residual']):.3e}"
-                ),
-                "armington_ev_abs_diff": float(f"{arm_ev_diff:.3e}"),
-                "armington_ev_rel_diff": float(f"{arm_ev_rel:.3e}"),
-                "passthrough_vs_numpy_max_abs_diff": float(f"{max(pt_diffs):.3e}"),
-                "passthrough_landed_identity_gap": float(
-                    f"{float(pt_iv_rust['identity_gap_landed_vs_cif']):.3e}"
-                ),
-            },
-            "breakdown_ms": {
-                "trq_250_rust_ms": round(trq_ms, 3),
-                "trq_250_python_ms": round(py_trq_ms, 3),
-                "roo_250_rust_ms": round(roo_ms, 3),
-                "roo_250_python_ms": round(py_roo_ms, 3),
-                "armington_2000hs6_rust_ms": round(arm_ms, 3),
-                "armington_2000hs6_python_ms": round(py_arm_ms, 3),
-                "passthrough_ols_6000obs_rust_ms": round(pt_ols_ms, 3),
-                "passthrough_iv_dom_6000obs_rust_ms": round(pt_iv_ms, 3),
-                "passthrough_iv_dom_6000obs_python_ms": round(py_pt_ms, 3),
-            },
+
+def command(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def compare(tmp, binary):
+    data, facts = inputs()
+    path = tmp / "input.bin"
+    data.tofile(path)
+    flags = [
+        "-O3",
+        "-mcpu=native"
+        if platform.machine() in ("arm64", "aarch64")
+        else "-march=native",
+        "-pthread",
+        "-std=c11",
+    ]
+    c_bin = tmp / "measure"
+    subprocess.run(
+        ["clang", *flags, ROOT / "benchmarks/screen.c", "-o", c_bin, "-lm"], check=True
+    )
+    expected, py_times, counts = reference(data)
+    engines = {}
+
+    def record(name, samples, arr, workers):
+        assert len(samples) == 9 and min(samples) > 0 and np.isfinite(arr).all()
+        assert arr.shape == expected.shape
+        diffs = np.max(np.abs(arr - expected), axis=0)
+        assert np.max(diffs) <= LIMIT, (name, diffs)
+        # Pairwise summation over contiguous columns, reported as means.
+        checksums = [float(a.copy().mean()) for a in arr.T]
+        engines[name] = {
+            "workers": workers,
+            "samples_ns": samples,
+            "median_ms": statistics.median(samples) / 1e6,
+            "checksum_means": checksums,
+            "max_abs_by_column": diffs.tolist(),
+            "max_abs": float(max(diffs)),
         }
 
-        if not args.check:
-            out_path = args.out if args.out is not None else Path(__file__).resolve().parent / "results.json"
-            out_path.write_text(json.dumps(results, indent=2) + "\n")
-        print(json.dumps(results, indent=2))
+    record("numpy", py_times, expected, 1)
+    for name, exe in [
+        ("clang", c_bin),
+        ("rust", ROOT / "target/release/examples/measure"),
+    ]:
+        result = tmp / f"{name}.bin"
+        samples = list(map(int, command(exe, path, result, str(THREADS)).splitlines()))
+        record(name, samples, np.fromfile(result, dtype="<f8").reshape(-1, 6), THREADS)
+    rust_output = np.fromfile(tmp / "rust.bin", dtype="<f8").reshape(-1, 6)
+    for name, engine in engines.items():
+        other = (
+            expected
+            if name == "numpy"
+            else np.fromfile(tmp / f"{name}.bin", dtype="<f8").reshape(-1, 6)
+        )
+        engine["max_abs_vs_rust"] = float(np.abs(rust_output - other).max())
+        engine["speedup_rust"] = engine["median_ms"] / engines["rust"]["median_ms"]
+        engine["checksum_max_abs"] = max(
+            abs(a - b)
+            for a, b in zip(
+                engine["checksum_means"],
+                engines["rust"]["checksum_means"],
+                strict=True,
+            )
+        )
+        assert engine["checksum_max_abs"] <= LIMIT
+    cli = json.loads(
+        command(
+            binary,
+            "screen",
+            "--input",
+            BOOK,
+            "--quota-share",
+            "0.8",
+            "--over-duty",
+            "0.2",
+        )
+    )
+    names = [
+        "price_ratio",
+        "quantity",
+        "other_change",
+        "rent",
+        "revenue_change",
+        "consumer_surplus_change",
+    ]
+    screen = np.array([[r[k] for k in names] for r in cli["scenarios"]])
+    selection = expected[(data[:, 3] == 0.8) & (data[:, 4] == 0.2)]
+    np.testing.assert_allclose(screen, selection, rtol=0, atol=LIMIT)
+    return {
+        "measured_at_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+        "host": {
+            "os": platform.platform(),
+            "architecture": platform.machine(),
+            "cpu": command("sysctl", "-n", "machdep.cpu.brand_string")
+            if platform.system() == "Darwin"
+            else platform.processor(),
+            "logical_cpus": os.cpu_count(),
+            "memory_bytes": os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"),
+        },
+        "versions": {
+            "rustc": command("rustc", "--version"),
+            "cargo": command("cargo", "--version"),
+            "clang": command("clang", "--version").splitlines()[0],
+            "python": platform.python_version(),
+            "numpy": np.__version__,
+            "scipy": scipy.__version__,
+            "Rscript": command("Rscript", "--version")
+            if shutil.which("Rscript")
+            else None,
+        },
+        "kernel": "single-origin TRQ Armington, sigma=2, demand=-1",
+        "columns": names,
+        "flags": {"clang": flags, "rust": "--release -C target-cpu=native"},
+        "data": facts,
+        "regimes": counts,
+        "engines": engines,
+        "limit": LIMIT,
+    }
 
-        # Enforce live parity bounds directly in --check and emission runs
-        p = results["parity"]
-        assert p["max_rel_diff"] <= 1e-8, p
-        assert p["trq_kkt_residual_max"] <= 1e-8, p
-        assert p["trq_vs_scipy_max_abs_diff"] <= 1e-8, p
-        assert p["multi_trq_kkt_residual_max"] <= 1e-8, p
-        assert p["multi_trq_vs_scipy_max_abs_diff"] <= 1e-6, p
-        assert p["fill_rate_mle_vs_scipy_max_abs_diff"] <= 1e-3, p
-        assert p["roo_vs_scipy_max_abs_diff"] <= 1e-10, p
-        assert p["armington_market_clearing_residual_max"] <= 1e-8, p
-        assert p["passthrough_vs_numpy_max_abs_diff"] <= 1e-10, p
-        assert p["passthrough_landed_identity_gap"] <= 1e-12, p
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+def validate(result):
+    _, facts = inputs()
+    assert result["data"] == facts
+    manifest = (ROOT / "data/MANIFEST.md").read_text()
+    for digest in facts["sha256"].values():
+        assert digest in manifest
+    assert sum(result["regimes"].values()) == facts["scenario_rows"]
+    assert set(result["engines"]) == {"numpy", "rust", "clang"}
+    rust = result["engines"]["rust"]["median_ms"]
+    for engine in result["engines"].values():
+        runs = engine["samples_ns"]
+        assert (
+            len(runs) == 9
+            and min(runs) > 0
+            and statistics.median(runs) / 1e6 == engine["median_ms"]
+        )
+        assert engine["speedup_rust"] == engine["median_ms"] / rust
+        assert engine["max_abs"] == max(engine["max_abs_by_column"]) <= LIMIT
+        assert 0 <= engine["max_abs_vs_rust"] <= LIMIT
+        assert (
+            engine["checksum_max_abs"]
+            == max(
+                abs(a - b)
+                for a, b in zip(
+                    engine["checksum_means"],
+                    result["engines"]["rust"]["checksum_means"],
+                    strict=True,
+                )
+            )
+            <= LIMIT
+        )
+    assert all(0 <= v <= LIMIT for v in result["solver_parity"].values()), result[
+        "solver_parity"
+    ]
+
+
+def tables(receipt):
+    for name in ("rust", "clang", "numpy"):
+        item = receipt["engines"][name]
+        yield f"| {name} | {item['workers']} | {item['median_ms']:.6f} | {item['speedup_rust']:.3f}× | {item['max_abs_vs_rust']:.6g} | {item['checksum_max_abs']:.6g} |"
+    for sector, value in receipt["data"]["by_sector_usd_tn"].items():
+        yield f"| {sector} | {value} |"
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    os.chdir(ROOT)
+    subprocess.run(
+        [
+            "cargo",
+            "build",
+            "--locked",
+            "--release",
+            "--workspace",
+            "--bins",
+            "--examples",
+        ],
+        env={**os.environ, "RUSTFLAGS": "-C target-cpu=native"},
+        check=True,
+    )
+    binary = ROOT / "target/release/trqroo"
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        result = compare(tmp, binary)
+        result["solver_parity"] = check_solvers(binary, tmp)
+    validate(result)
+    if args.check:
+        saved = json.loads(RECEIPT.read_text())
+        validate(saved)
+        assert saved["solver_parity"].keys() == result["solver_parity"].keys()
+        assert saved["regimes"] == result["regimes"]
+        readme = (ROOT / "README.md").read_text()
+        for row in tables(saved):
+            assert row in readme, f"Stale README row {row}"
+        for engine, item in result["engines"].items():
+            np.testing.assert_allclose(
+                item["checksum_means"],
+                saved["engines"][engine]["checksum_means"],
+                atol=LIMIT,
+                rtol=0,
+            )
+    else:
+        RECEIPT.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+    for name, item in result["engines"].items():
+        print(
+            f"{name} {item['median_ms']:.6f} ms, Rust speedup {item['speedup_rust']:.3f}x, max error {item['max_abs']:.3g}"
+        )
+    print("Worst solver diagnostic", max(result["solver_parity"].values()))
 
 
 if __name__ == "__main__":
